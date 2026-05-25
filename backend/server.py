@@ -73,11 +73,13 @@ _pipeline = None
 _regime_mgr = None
 _scanner = None
 _risk_mgr = None
+_swarm_engine = None
+_bayesian_mgr = None
 _trading_loop = None
 
 
 def get_components():
-    global _alpaca, _pipeline, _regime_mgr, _scanner, _risk_mgr, _trading_loop
+    global _alpaca, _pipeline, _regime_mgr, _scanner, _risk_mgr, _swarm_engine, _bayesian_mgr, _trading_loop
     if _alpaca is None:
         from trading.alpaca_client import AlpacaClient
         from agents.pipeline import AgentPipeline
@@ -85,6 +87,12 @@ def get_components():
         from trading.scanner import UniverseScanner
         from trading.risk import RiskManager
         from trading.loop import TradingLoop
+        from trading.bayesian_engine import BayesianDecisionEngineUS
+        from agent.skills import SkillLoader
+        from agent.persistent_memory import PersistentMemory
+        from agent.providers import ChatLLM, OpenRouterChatLLM
+        from agent.registry_default import create_default_registry
+        from swarm.engine import SwarmEngine
 
         _alpaca = AlpacaClient(
             api_key=os.environ.get("ALPACA_API_KEY", ""),
@@ -99,6 +107,14 @@ def get_components():
         _regime_mgr = RegimeManager()
         _scanner = UniverseScanner(alpaca_client=_alpaca)
         _risk_mgr = RiskManager(db)
+        
+        _bayesian_mgr = BayesianDecisionEngineUS(mode="normal")
+        _memory = PersistentMemory()
+        _skill_loader = SkillLoader()
+        _chat = OpenRouterChatLLM(api_key=_active_llm_key, model="openai/gpt-4o")
+        _registry = create_default_registry(_skill_loader, _memory)
+        _swarm_engine = SwarmEngine(chat=_chat, registry=_registry, skill_loader=_skill_loader)
+        
         _trading_loop = TradingLoop(
             db=db,
             alpaca=_alpaca,
@@ -106,6 +122,8 @@ def get_components():
             regime_manager=_regime_mgr,
             scanner=_scanner,
             risk_manager=_risk_mgr,
+            swarm_engine=_swarm_engine,
+            bayesian_engine=_bayesian_mgr,
             broadcast_fn=lambda data: asyncio.create_task(manager.broadcast(data)),
         )
     return _alpaca, _pipeline, _regime_mgr, _scanner, _risk_mgr, _trading_loop
@@ -596,6 +614,100 @@ async def get_morning_brief():
     if not brief:
         return {"status": "no_brief_yet", "message": "Brief runs 25 minutes before market open"}
     return brief
+
+
+# ── Enhanced Modules (from trading-system integration) ────────────────────────
+
+@api_router.get("/hybrid-regime")
+async def get_hybrid_regime():
+    """Hybrid regime: sentiment (VIX/F&G) + technical (200-SMA/ATR) ensemble."""
+    try:
+        from trading.hybrid_regime import HybridRegimeManager
+        hybrid = HybridRegimeManager()
+        result = await hybrid.get_current()
+        result.pop("updated_at", None)
+        return result
+    except Exception as e:
+        logger.error(f"Hybrid regime error: {e}")
+        raise HTTPException(500, f"Hybrid regime failed: {e}")
+
+
+@api_router.get("/self-improvement/daily")
+async def run_daily_self_improvement():
+    """Run daily self-improvement review (trade analysis + issue detection)."""
+    try:
+        from agents.self_improver import SelfImproverAgent
+        improver = SelfImproverAgent(db)
+        return await improver.run_daily_review()
+    except Exception as e:
+        logger.error(f"Self-improvement daily error: {e}")
+        raise HTTPException(500, f"Self-improvement failed: {e}")
+
+
+@api_router.get("/self-improvement/weekly")
+async def run_weekly_self_improvement(days: int = 7):
+    """Run weekly self-improvement review with deeper analysis."""
+    try:
+        from agents.self_improver import SelfImproverAgent
+        improver = SelfImproverAgent(db)
+        return await improver.run_weekly_review(days=days)
+    except Exception as e:
+        logger.error(f"Self-improvement weekly error: {e}")
+        raise HTTPException(500, f"Self-improvement failed: {e}")
+
+
+@api_router.get("/self-improvement/summary")
+async def get_self_improvement_summary(days: int = 7):
+    """Human-readable self-improvement summary (for Claude Code / dashboard)."""
+    try:
+        from agents.self_improver import SelfImproverAgent
+        improver = SelfImproverAgent(db)
+        text = await improver.get_review_summary_text(days=days)
+        return {"summary": text, "period_days": days}
+    except Exception as e:
+        logger.error(f"Self-improvement summary error: {e}")
+        raise HTTPException(500, f"Self-improvement failed: {e}")
+
+
+@api_router.get("/self-improvement/history")
+async def get_self_improvement_history(limit: int = 10):
+    """Past self-improvement reviews from MongoDB."""
+    reviews = await db.self_improvement_reviews.find(
+        {}, {"_id": 0}
+    ).sort("created_at", -1).limit(limit).to_list(limit)
+    return reviews
+
+
+@api_router.get("/swing-book")
+async def get_swing_book():
+    """Swing book status and positions."""
+    try:
+        from trading.swing_manager import SwingManager
+        alpaca, _, _, _, _, _ = get_components()
+        swing = SwingManager(db, alpaca)
+        return await swing.get_swing_summary()
+    except Exception as e:
+        logger.error(f"Swing book error: {e}")
+        raise HTTPException(500, f"Swing book failed: {e}")
+
+
+@api_router.post("/swing-book/rebalance")
+async def trigger_swing_rebalance():
+    """Manually trigger swing book rebalance."""
+    try:
+        from trading.swing_manager import SwingManager
+        alpaca, _, regime_mgr, _, _, _ = get_components()
+        swing = SwingManager(db, alpaca)
+        if not swing.enabled:
+            return {"status": "disabled", "message": "Set ENABLE_SWING_BOOK=true in .env"}
+        regime_data = await regime_mgr.get_current()
+        regime = regime_data.get("regime", "neutral")
+        account = await alpaca.get_account()
+        pv = float(account.get("portfolio_value", 0))
+        return await swing.check_and_rebalance(regime, pv)
+    except Exception as e:
+        logger.error(f"Swing rebalance error: {e}")
+        raise HTTPException(500, f"Swing rebalance failed: {e}")
 
 
 # ── WebSocket ─────────────────────────────────────────────────────────────────

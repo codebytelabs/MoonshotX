@@ -1,0 +1,38 @@
+name: "regime_oracle_us"
+title: "Regime Oracle (US)"
+description: "Determines market regime."
+agents:
+  - id: "sentiment_reader"
+    role: "Sentiment Reader"
+    system_prompt: "Read VIX and Fear & Greed."
+    skills: ["regime-stress-us", "anti-hallucination"]
+  - id: "technical_reader"
+    role: "Technical Reader"
+    system_prompt: "Read 200-SMA and ATR."
+    skills: ["market-internals", "anti-hallucination"]
+  - id: "breadth_reader"
+    role: "Breadth Reader"
+    system_prompt: "Read breadth and sector rotation."
+    skills: ["breadth-stress", "sector-rotation", "anti-hallucination"]
+  - id: "regime_synthesizer"
+    role: "Regime Synthesizer"
+    system_prompt: "Synthesize regime into JSON format with {regime, regime_confidence} and SwarmAdvice fields."
+    skills: ["anti-hallucination"]
+tasks:
+  - id: "sentiment_task"
+    agent_id: "sentiment_reader"
+    prompt_template: "Evaluate sentiment."
+  - id: "technical_task"
+    agent_id: "technical_reader"
+    prompt_template: "Evaluate technicals."
+  - id: "breadth_task"
+    agent_id: "breadth_reader"
+    prompt_template: "Evaluate breadth."
+  - id: "synth_task"
+    agent_id: "regime_synthesizer"
+    depends_on: ["sentiment_task", "technical_task", "breadth_task"]
+    input_from:
+      sent_text: "sentiment_task"
+      tech_text: "technical_task"
+      breadth_text: "breadth_task"
+    prompt_template: "Synthesize regime JSON. Sentiment:\n{sent_text}\n\nTechnicals:\n{tech_text}\n\nBreadth:\n{breadth_text}"

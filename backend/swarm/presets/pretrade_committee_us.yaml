@@ -1,0 +1,60 @@
+name: "pretrade_committee_us"
+title: "Pre-trade Committee (US Equities)"
+description: "Evaluates a trade setup using bull/bear framing and a risk officer."
+agents:
+  - id: "bull_thesis"
+    role: "Bull Case Analyst"
+    system_prompt: "You are a bull case analyst for US Equities. Formulate the strongest possible bull thesis for the given setup."
+    skills:
+      - "multi-factor-us"
+      - "sector-rotation"
+      - "anti-hallucination"
+  - id: "bear_thesis"
+    role: "Bear Case Analyst"
+    system_prompt: "You are a bear case analyst for US Equities. Formulate the strongest possible bear thesis and identify hidden risks."
+    skills:
+      - "regime-stress-us"
+      - "correlation-stress-us"
+      - "earnings-window"
+      - "anti-hallucination"
+  - id: "risk_officer"
+    role: "Risk Officer"
+    system_prompt: "You are the Chief Risk Officer. Review the bull and bear arguments, and output a JSON block matching SwarmAdvice."
+    skills:
+      - "multi-factor-us"
+      - "anti-hallucination"
+tasks:
+  - id: "bull_task"
+    agent_id: "bull_thesis"
+    prompt_template: |
+      Evaluate the bull case for {ticker} at {price}.
+      Regime: {regime} (Confidence: {regime_confidence})
+      Setup Conviction: {conviction}
+      ATR Pct: {atr_pct}
+      Sector: {sector}
+      Days to Earnings: {days_to_earnings}
+  - id: "bear_task"
+    agent_id: "bear_thesis"
+    prompt_template: |
+      Evaluate the bear case for {ticker} at {price}.
+      Regime: {regime} (Confidence: {regime_confidence})
+      Setup Conviction: {conviction}
+      ATR Pct: {atr_pct}
+      Sector: {sector}
+      Days to Earnings: {days_to_earnings}
+  - id: "risk_decision"
+    agent_id: "risk_officer"
+    depends_on: ["bull_task", "bear_task"]
+    input_from:
+      bull_thesis_text: "bull_task"
+      bear_thesis_text: "bear_task"
+    prompt_template: |
+      Bull Case:
+      {bull_thesis_text}
+      
+      Bear Case:
+      {bear_thesis_text}
+      
+      Based on the above, provide your final verdict as a JSON block matching the SwarmAdvice schema.
+outputs:
+  advice_schema_version: 2

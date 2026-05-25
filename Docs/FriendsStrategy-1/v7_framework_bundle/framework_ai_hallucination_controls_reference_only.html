@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>v7 Framework — 9 Anti-Hallucination Controls Reference</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: #FAFAFA; color: #1A1A1A; font-family: 'Calibri', 'Helvetica Neue', sans-serif; line-height: 1.5; }
+  body { max-width: 1100px; margin: 0 auto; padding: 40px 30px 80px; }
+
+  /* Header */
+  .top-dots { text-align: center; margin-bottom: 18px; }
+  .top-dots span { display: inline-block; width: 8px; height: 8px; background: #D4A017; border-radius: 50%; margin: 0 4px; }
+  h1 { font-family: Georgia, 'Times New Roman', serif; font-size: 32px; font-weight: bold; color: #1A2B5C; text-align: center; margin-bottom: 10px; }
+  .subtitle { font-family: Georgia, serif; font-style: italic; font-size: 16px; color: #D4A017; text-align: center; margin-bottom: 8px; }
+  .meta { font-size: 12px; color: #6B6B6B; text-align: center; font-style: italic; margin-bottom: 30px; }
+
+  /* Intro block */
+  .intro { background: #FFF; border-left: 4px solid #D4A017; padding: 18px 22px; margin-bottom: 32px; font-size: 14px; color: #3D3D3D; }
+  .intro strong { color: #1A2B5C; }
+
+  /* Group sections */
+  .group { margin-bottom: 36px; }
+  .group-header { display: flex; align-items: baseline; gap: 14px; margin-bottom: 6px; }
+  .group-label { font-size: 11px; font-weight: bold; letter-spacing: 4px; text-transform: uppercase; color: #6B6B6B; }
+  .group-title { font-family: Georgia, serif; font-size: 22px; font-weight: bold; color: #1A2B5C; }
+  .group-desc { font-size: 13px; font-style: italic; color: #6B6B6B; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1.5px solid #D4A017; }
+
+  /* Control cards */
+  .control { background: #FFF; border-radius: 4px; margin-bottom: 14px; padding: 0; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.06); position: relative; }
+  .control-bar { width: 6px; position: absolute; left: 0; top: 0; bottom: 0; }
+  .control-content { padding: 18px 22px 18px 32px; }
+
+  .control-head { display: flex; align-items: center; gap: 14px; margin-bottom: 12px; }
+  .control-letter { font-family: Georgia, serif; font-size: 28px; font-weight: bold; line-height: 1; }
+  .control-name { font-family: Georgia, serif; font-size: 18px; font-weight: bold; color: #1A2B5C; }
+  .control-where { font-size: 11px; color: #6B6B6B; font-style: italic; margin-left: auto; text-align: right; }
+
+  .control-section { margin-bottom: 10px; }
+  .control-section:last-child { margin-bottom: 0; }
+  .control-section-label { font-size: 10px; font-weight: bold; letter-spacing: 3px; text-transform: uppercase; color: #9A9A9A; margin-bottom: 4px; }
+  .control-section-body { font-size: 13.5px; color: #1A1A1A; line-height: 1.55; }
+  .control-section-body code { font-family: Consolas, 'Courier New', monospace; font-size: 12.5px; background: #F4EFE0; padding: 1px 5px; border-radius: 2px; }
+  .control-section-body em { color: #6B6B6B; }
+
+  /* Per-control colors — set both bar background and letter color */
+  .ctrl-A .control-bar { background: #C44536; } .ctrl-A .control-letter { color: #C44536; }
+  .ctrl-B .control-bar { background: #2A6F4D; } .ctrl-B .control-letter { color: #2A6F4D; }
+  .ctrl-C .control-bar { background: #7A4CB5; } .ctrl-C .control-letter { color: #7A4CB5; }
+  .ctrl-D .control-bar { background: #D97706; } .ctrl-D .control-letter { color: #D97706; }
+  .ctrl-E .control-bar { background: #1E6091; } .ctrl-E .control-letter { color: #1E6091; }
+  .ctrl-F .control-bar { background: #6B4E16; } .ctrl-F .control-letter { color: #6B4E16; }
+  .ctrl-G .control-bar { background: #A31621; } .ctrl-G .control-letter { color: #A31621; }
+  .ctrl-H .control-bar { background: #2D2D2D; } .ctrl-H .control-letter { color: #2D2D2D; }
+  .ctrl-I .control-bar { background: #1A5E63; } .ctrl-I .control-letter { color: #1A5E63; }
+
+  /* Closing synthesis */
+  .closing { background: #1A2B5C; color: #FFF; padding: 24px 28px; border-radius: 4px; margin-top: 36px; }
+  .closing h2 { font-family: Georgia, serif; font-size: 18px; font-weight: bold; margin-bottom: 12px; color: #D4A017; }
+  .closing p { font-size: 14px; line-height: 1.6; margin-bottom: 10px; }
+  .closing p:last-child { margin-bottom: 0; }
+  .closing strong { color: #D4A017; }
+
+  /* Footer */
+  footer { margin-top: 40px; font-size: 11px; color: #9A9A9A; text-align: center; font-style: italic; }
+
+  /* Print */
+  @media print {
+    body { background: #FFF; padding: 20px; }
+    .control { box-shadow: none; border: 1px solid #E5E5E5; page-break-inside: avoid; }
+    .closing { background: #FFF; color: #1A1A1A; border: 2px solid #1A2B5C; }
+    .closing h2 { color: #1A2B5C; }
+    .closing strong { color: #1A2B5C; }
+  }
+</style>
+</head>
+<body>
+
+<div class="top-dots"><span></span><span></span><span></span></div>
+<h1>The 9 Anti-Hallucination Controls</h1>
+<div class="subtitle">v7 framework — reference only</div>
+<div class="meta">Companion to the v7 Equity Research Framework. Reference document — not a workflow file.</div>
+
+<div class="intro">
+  <p>The v7 framework's defense against AI hallucination is a system of <strong>nine inference-time controls</strong>, grouped by what they govern. <strong>INPUTS</strong> (A, D, E) control where data comes from. <strong>NUMBERS</strong> (B, C, F) control how data is handled once it's in. <strong>PROCESS</strong> (G, H, I) control what happens during conflict resolution and output.</p>
+  <p style="margin-top:10px">For each control: the rule, why it matters, the specific failure mode it prevents, and where in the v7 framework the rule lives. Letters A–I are taxonomy labels for this reference; the framework text itself does not use these letters.</p>
+</div>
+
+<!-- ============ GROUP 1: INPUTS ============ -->
+<div class="group">
+  <div class="group-header">
+    <span class="group-label">Inputs</span>
+    <span class="group-title">Where data comes from</span>
+  </div>
+  <div class="group-desc">Verifying sources before any number enters the analysis.</div>
+
+  <div class="control ctrl-A">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">A</span>
+        <span class="control-name">Source Discipline</span>
+        <span class="control-where">Ground Rules 1, 3, 5<br>Data Sourcing &amp; Validation Hierarchy</span>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">The Rule</div>
+        <div class="control-section-body">Every quarter requires a fresh fetch of every primary source. Each cell carries a <code>URL + access date</code>. URLs from prior sessions are invalidated even if the file hasn't changed. Source priority: SEC EDGAR &gt; earnings transcript &gt; IR letter &gt; 8-K exhibits &gt; aggregators (last resort, always flagged).</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Why it matters</div>
+        <div class="control-section-body">The biggest hidden risk in AI-assisted finance work is the model silently reusing numbers from a prior session. The data feels consistent, but it's stale. Fresh fetch eliminates that pathway.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Failure mode prevented</div>
+        <div class="control-section-body"><em>An AI that says "Apple's Q3 revenue was $94B" because it remembered that figure from training, when the actual filed number was $94.93B — a rounding error that compounds into a wrong valuation read.</em></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="control ctrl-D">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">D</span>
+        <span class="control-name">Short Interest Discipline</span>
+        <span class="control-where">Short interest sourcing rule<br>(5-point hierarchy)</span>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">The Rule</div>
+        <div class="control-section-body">Short interest comes from FINRA's official bi-monthly settlement report. Both settlement date and publication date stated. If older than 2 weeks, flagged <code>⚠️ Est.</code>. Fintel.io paste from the user is treated as primary-grade. Aggregators last-resort. Never extrapolate between settlement dates.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Why it matters</div>
+        <div class="control-section-body">Short interest is one of the most misquoted figures in financial media — aggregators show numbers weeks out of date, extrapolated, or pulled from different settlement windows.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Failure mode prevented</div>
+        <div class="control-section-body"><em>A trade thesis built on "27% short interest" when the current FINRA figure is 19% — because the aggregator was citing a 5-week-old settlement, before a major short cover event.</em></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="control ctrl-E">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">E</span>
+        <span class="control-name">Price Discipline</span>
+        <span class="control-where">Ground Rule 2<br>Section C header rules</span>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">The Rule</div>
+        <div class="control-section-body">Today's date and the price date both stated explicitly at the top of Section C. Gap between them must be <code>≤ 5 trading days</code> — if exceeded, re-search before publishing. Closing price cross-checked against two independent sources when it drives valuation.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Why it matters</div>
+        <div class="control-section-body">Valuation multiples depend on price. A stale price applied to fresh financials produces a multiple that looks reasonable but is fictional.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Failure mode prevented</div>
+        <div class="control-section-body"><em>"P/E of 18" computed from a Tuesday close on a stock that gapped up 12% Wednesday morning on earnings — the actual current P/E is closer to 20, but the cell silently lies.</em></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ GROUP 2: NUMBERS ============ -->
+<div class="group">
+  <div class="group-header">
+    <span class="group-label">Numbers</span>
+    <span class="group-title">How data is handled</span>
+  </div>
+  <div class="group-desc">Discipline applied to every figure that reaches the page.</div>
+
+  <div class="control ctrl-B">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">B</span>
+        <span class="control-name">Number Discipline</span>
+        <span class="control-where">Ground Rules 7, 8<br>Citation requirements</span>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">The Rule</div>
+        <div class="control-section-body">No round numbers without a source. Every figure cites the exact digit and its location: <code>"$2,487M per cash flow statement, p. 7"</code>. No estimates from chart heights in deck PDFs. Computed figures (margins, TTM sums) require derivation footnotes.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Why it matters</div>
+        <div class="control-section-body">"Approximately" is the language of analysis that sounds rigorous but isn't. Real disclosure has precise numbers. Approximation means citing your own guess, not the company.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Failure mode prevented</div>
+        <div class="control-section-body"><em>A capex figure given as "~$2.5B" when the filed number was $2.87B — a 15% understatement that flows into wrong free cash flow, wrong P/FCF, wrong trade decision.</em></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="control ctrl-C">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">C</span>
+        <span class="control-name">Consensus Discipline</span>
+        <span class="control-where">Consensus estimates section<br>P/FCF (Fwd) derivation hierarchy</span>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">The Rule</div>
+        <div class="control-section-body">Every consensus estimate carries three required fields: <code>source</code> (FactSet, Bloomberg, Visible Alpha, etc.), <code>pull date</code>, and <code>analyst count</code>. Missing any one — the cell is Missing Data, never a guess. P/FCF (Fwd) follows a strict 3-tier derivation: management guide first, sourced consensus second, Missing Data third.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Why it matters</div>
+        <div class="control-section-body">Consensus estimates are where AI hallucinates most aggressively — the model has read thousands of analyst notes during training and can confidently fabricate a "consensus" with no actual provenance.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Failure mode prevented</div>
+        <div class="control-section-body"><em>"Consensus EPS of $1.42" cited with no source, no date, no analyst count — invented entirely, but reads like a real number. The trade is built on a figure that doesn't exist anywhere.</em></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="control ctrl-F">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">F</span>
+        <span class="control-name">Flex Template Discipline</span>
+        <span class="control-where">Section A flex rules (Steps 1–4)<br>Section C flex rules</span>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">The Rule</div>
+        <div class="control-section-body">Tables built from rows the company actually reports. No padding with all-Missing-Data rows. Conditional rows (Gross Profit, Adj. EBITDA, FCF) included only if the company reports them. Omission permitted only for structural non-applicability — never to hide unflattering numbers.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Why it matters</div>
+        <div class="control-section-body">A clean-looking table with empty cells signals different things depending on why those cells are empty. Padding produces tables that look complete but communicate nothing. Honest omission communicates everything.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Failure mode prevented</div>
+        <div class="control-section-body"><em>A four-row gross margin table where three rows are dashes, suggesting the company "doesn't report" gross margin — when in fact they do, the analysis just couldn't find it. The reader can't distinguish "non-reported" from "not retrieved."</em></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ GROUP 3: PROCESS ============ -->
+<div class="group">
+  <div class="group-header">
+    <span class="group-label">Process</span>
+    <span class="group-title">What happens during &amp; after</span>
+  </div>
+  <div class="group-desc">Conflict resolution, gap detection, output discipline.</div>
+
+  <div class="control ctrl-G">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">G</span>
+        <span class="control-name">Contradiction Protocols</span>
+        <span class="control-where">Validation checklist<br>Prior-quarter delta check</span>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">The Rule</div>
+        <div class="control-section-body">When deck and 10-Q disagree, the <strong>10-Q wins</strong> by default — it's the legal filing — and the deck error is flagged in commentary. News conflicts: both sources cited with reasoning. Prior-quarter restatements flagged automatically with delta amount and the company's stated reason.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Why it matters</div>
+        <div class="control-section-body">Companies routinely publish slightly different figures across deck, press release, and 10-Q. Without a hierarchy, the framework would silently pick one and the contradiction would disappear.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Failure mode prevented</div>
+        <div class="control-section-body"><em>Using a deck's "$1.2B revenue" when the 10-Q two weeks later shows $1.18B — a $20M discrepancy that, in fast-trading mid-caps, is the difference between beating consensus and missing it. Plus: silent restatements that break YoY trends invisibly.</em></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="control ctrl-H">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">H</span>
+        <span class="control-name">Stop &amp; Ask</span>
+        <span class="control-where">Pre-Publication Self-Check<br>Stop-and-ask trigger (4 conditions)</span>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">The Rule</div>
+        <div class="control-section-body">Before publishing, four trigger conditions are checked. If <strong>any one</strong> fires, the framework halts and asks the user how to proceed: (a) publish with gaps flagged, (b) wait for additional filings, (c) accept best-effort estimates with explicit reasoning. Triggers: headline metric Missing Data, two+ Section A rows missing, unresolvable reconciliation, unresolvable news conflict.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Why it matters</div>
+        <div class="control-section-body">Most AI is trained to always produce an answer. In trading, a confident-but-wrong answer is worse than no answer. Stop &amp; Ask is the framework deliberately refusing to ship output it doesn't trust — and putting the choice in the user's hands.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Failure mode prevented</div>
+        <div class="control-section-body"><em>A complete-looking analysis published while a critical number was estimated, the gap unmarked, the trader unaware. Stop &amp; Ask makes that scenario impossible by design — it's also the enforcement mechanism that gives the other 8 controls teeth.</em></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="control ctrl-I">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">I</span>
+        <span class="control-name">Terminology Discipline</span>
+        <span class="control-where">Terminology rules (4 exact labels)<br>Section C reason-label rule</span>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">The Rule</div>
+        <div class="control-section-body">Four exact labels, used precisely:<br>
+        &nbsp;&nbsp;<code>Missing Data</code> — not found in primary sources<br>
+        &nbsp;&nbsp;<code>Not Disclosed</code> — company exists, was asked, chose not to disclose<br>
+        &nbsp;&nbsp;<code>Not Meaningful</code> — math is genuinely ambiguous, no clearer reason fits<br>
+        &nbsp;&nbsp;<code>⚠️ Est.</code> — derived or estimated, not directly sourced<br>
+        For Section C ratios, "NM" is forbidden as default — specific reasons required ("Negative TTM EPS," "Fwd FCF not guided / no consensus sourced").</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Why it matters</div>
+        <div class="control-section-body">A blank cell or a dash tells the reader nothing. Each of the four labels carries different information, and forces the analyst to state <em>why</em> a cell is empty rather than letting that detail vanish.</div>
+      </div>
+      <div class="control-section">
+        <div class="control-section-label">Failure mode prevented</div>
+        <div class="control-section-body"><em>A table where every gap reads as a generic dash, hiding the difference between "company refused to disclose this" — a real signal — and "we couldn't find it" — a research gap. The reader can't tell which is which.</em></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ CLOSING ============ -->
+<div class="closing">
+  <h2>How the controls work together</h2>
+  <p><strong>A, D, E</strong> govern <strong>INPUTS</strong> — where data enters the analysis.</p>
+  <p><strong>B, C, F</strong> govern <strong>NUMBERS</strong> — how data is handled once it's in.</p>
+  <p><strong>G, H, I</strong> govern <strong>PROCESS</strong> — what happens during conflict resolution and output.</p>
+  <p style="margin-top:14px"><strong>Stop &amp; Ask (H) is the enforcement mechanism.</strong> Without it, the other 8 controls would be cosmetic — a self-check that flags problems but ships anyway is theater. H gives them teeth.</p>
+  <p style="margin-top:14px"><em>Together they don't eliminate hallucinations — they shrink the space where errors can hide.</em></p>
+</div>
+
+<footer>
+  Reference document. Companion to <code>projects_instructions.md</code>. Open in any browser. Print-friendly.
+</footer>
+
+</body>
+</html>

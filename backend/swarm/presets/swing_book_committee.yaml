@@ -1,0 +1,38 @@
+name: "swing_book_committee"
+title: "Swing Book Committee"
+description: "Updates macro allocations based on regime."
+agents:
+  - id: "macro_rotation_analyst"
+    role: "Macro Rotation Analyst"
+    system_prompt: "Analyze sector rotation."
+    skills: ["sector-rotation", "regime-stress-us", "anti-hallucination"]
+  - id: "valuation_analyst"
+    role: "Valuation Analyst"
+    system_prompt: "Analyze valuation multiples vs 5Y avg."
+    skills: ["anti-hallucination"]
+  - id: "correlation_analyst"
+    role: "Correlation Analyst"
+    system_prompt: "Analyze correlations."
+    skills: ["correlation-stress-us", "anti-hallucination"]
+  - id: "risk_officer"
+    role: "Risk Officer"
+    system_prompt: "Output approved MACRO_ALLOCATIONS map JSON."
+    skills: ["multi-factor-us", "anti-hallucination"]
+tasks:
+  - id: "macro_task"
+    agent_id: "macro_rotation_analyst"
+    prompt_template: "Evaluate sector rotation."
+  - id: "val_task"
+    agent_id: "valuation_analyst"
+    prompt_template: "Evaluate valuation multiples."
+  - id: "corr_task"
+    agent_id: "correlation_analyst"
+    prompt_template: "Evaluate correlations."
+  - id: "risk_task"
+    agent_id: "risk_officer"
+    depends_on: ["macro_task", "val_task", "corr_task"]
+    input_from:
+      macro_text: "macro_task"
+      val_text: "val_task"
+      corr_text: "corr_task"
+    prompt_template: "Output MACRO_ALLOCATIONS JSON. Macro:\n{macro_text}\n\nValuation:\n{val_text}\n\nCorrelation:\n{corr_text}"

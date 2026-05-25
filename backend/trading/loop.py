@@ -1,14 +1,17 @@
 """Main trading loop — orchestrates all components."""
 import asyncio
 import logging
+import os
 from datetime import datetime, timezone, date
 from trading.position_manager import PositionManager
 from trading.correlation import can_add_to_sector, get_concentration_summary
 from trading.earnings import is_in_blackout
-from trading.momentum import confirm_intraday_momentum
+from trading.momentum import confirm_intraday_momentum, confirm_short_momentum
 from trading.morning_brief import run_morning_brief
 from trading.market_compare import log_daily_comparison
 from trading.scanner import BROAD_WATCHLIST
+from trading.chiron import run_chiron
+from swarm.preset_loader import PresetLoader
 
 logger = logging.getLogger("moonshotx.loop")
 
@@ -20,14 +23,17 @@ ENTRY_SCAN_INTERVAL_MINS = 5  # only scan for new entries every 5 min (PM runs e
 
 
 class TradingLoop:
-    def __init__(self, db, alpaca, pipeline, regime_manager, scanner, risk_manager, broadcast_fn):
+    def __init__(self, db, alpaca, pipeline, regime_manager, scanner, risk_manager, swarm_engine, bayesian_engine, broadcast_fn):
         self.db = db
         self.alpaca = alpaca
         self.pipeline = pipeline
         self.regime = regime_manager
         self.scanner = scanner
         self.risk = risk_manager
+        self.swarm = swarm_engine
+        self.bayesian = bayesian_engine
         self.broadcast = broadcast_fn
+        self.preset_loader = PresetLoader()
         self.position_mgr = PositionManager(alpaca, db, broadcast_fn)
         self.loop_count = 0
         self._premarket_queue: list = []   # pre-approved entries ready to fire at open
@@ -56,6 +62,13 @@ class TradingLoop:
         self.loop_count += 1
         state.loop_count = self.loop_count
         logger.info(f"Loop #{self.loop_count} starting")
+        
+        from datetime import timedelta
+        if not hasattr(self, "_last_chiron"):
+            self._last_chiron = datetime.now(timezone.utc) - timedelta(hours=24)
+        if (datetime.now(timezone.utc) - self._last_chiron).total_seconds() >= int(os.environ.get("CHIRON_INTERVAL_HOURS", 6)) * 3600:
+            self._last_chiron = datetime.now(timezone.utc)
+            asyncio.create_task(run_chiron(self.db))
 
         # ── 1. Market clock check ──────────────────────────────────────────
         clock = await self.alpaca.get_clock()
@@ -169,6 +182,18 @@ class TradingLoop:
                     logger.info(f"[EOD] Daily market comparison logged: MoonshotX={summary.get('portfolio_return_pct')}%")
                 except Exception as e:
                     logger.error(f"[EOD] Daily market comparison failed: {e}")
+
+                # ── Self-improvement daily review (after EOD close) ──
+                try:
+                    from agents.self_improver import SelfImproverAgent
+                    improver = SelfImproverAgent(self.db)
+                    review = await improver.run_daily_review()
+                    issues = review.get("issues", [])
+                    if issues:
+                        logger.warning(f"[SELF-IMPROVE] {len(issues)} issues detected: {[i['type'] for i in issues]}")
+                    self.broadcast({"type": "self_improvement_review", **review})
+                except Exception as e:
+                    logger.error(f"[EOD] Self-improvement review failed: {e}")
             return
 
         # ── 5c. Manage open positions (trailing stops, partials, stale) ──
@@ -292,21 +317,44 @@ class TradingLoop:
             logger.info("No candidates passed pre-filter")
             return
 
-        logger.info(f"Pre-filter passed {len(batch_payload)}/{len(candidates)} candidates — sending to batched pipeline (2 LLM calls)")
+        logger.info(f"Pre-filter passed {len(batch_payload)}/{len(candidates)} candidates — sending to SwarmEngine")
 
-        # ── 10. Batched pipeline (2 LLM calls for ALL candidates) ─────────
-        portfolio_context = {
-            "open_positions": open_count,
-            "daily_pnl": self.risk.daily_pnl,
-            "regime": regime,
-            "portfolio_value": portfolio_value,
-        }
-        results = await self.pipeline.run_batch(
-            candidates_with_data=batch_payload,
-            regime=regime,
-            regime_data=regime_data,
-            portfolio_context=portfolio_context,
-        )
+        # ── 10. Swarm Evaluation (Parallel execution via Swarm Engine) ─────────
+        preset = self.preset_loader._presets.get("pretrade_committee_us")
+        results = []
+        if preset:
+            async def _eval_candidate(c_payload):
+                inputs = {
+                    "ticker": c_payload["ticker"],
+                    "price": c_payload["md"].get("price", 0),
+                    "regime": regime,
+                    "regime_confidence": regime_data.get("confidence", 0.5),
+                    "conviction": c_payload["bayesian_score"],
+                    "atr_pct": c_payload["md"].get("atr_pct", 0),
+                    "sector": c_payload["md"].get("sector", "unknown"),
+                    "days_to_earnings": c_payload["md"].get("days_to_earnings", 99),
+                }
+                advice = await self.swarm.run(preset=preset, inputs=inputs)
+                
+                # Merge SwarmAdvice into Bayesian prior
+                dec = self.bayesian.decide(c_payload["md"], swarm_advice=advice)
+                final_decision = "APPROVE" if dec.get("action") in ("proceed", "proceed_reduced") else "REJECT"
+                final_conviction = dec.get("posterior", 0.5)
+                
+                return {
+                    "decision": final_decision,
+                    "ticker": c_payload["ticker"],
+                    "plan": {},  # Default to empty plan, stop_loss will be calculated dynamically via ATR
+                    "verdict": {"conviction_score": final_conviction},
+                    "decision_id": advice.run_id,
+                }
+            
+            # Run all swarm evaluations in parallel
+            results = await asyncio.gather(*[_eval_candidate(c) for c in batch_payload], return_exceptions=True)
+            results = [r for r in results if not isinstance(r, Exception)]
+        else:
+            logger.warning("Preset 'pretrade_committee_us' not found, skipping Swarm evaluation")
+
         self._last_scan_time = datetime.now(timezone.utc)   # update scan gate timestamp
 
         # ── 11. Save logs + execute approved entries (capped per loop) ────
@@ -345,66 +393,133 @@ class TradingLoop:
         result = entry_data.get("result", {})
         md = entry_data.get("md", {})
         plan = result.get("plan", {})
+        side = result.get("side", "buy")
+        direction = result.get("direction", "LONG")
+        is_short = side == "sell"
 
         conviction = result.get("verdict", {}).get("conviction_score", 0.7)
 
-        # ── Re-entry cooldown: don't re-buy stocks we just dumped ──────────
+        # ── Re-entry cooldown ────────────────────────────────────────────────
         in_cooldown, cooldown_reason = self.position_mgr.is_in_cooldown(ticker)
         if in_cooldown:
             logger.info(f"Entry BLOCKED for {ticker}: {cooldown_reason}")
             return False
 
-        # ── Intraday momentum gate: only buy if stock is trending UP now ──
-        confirmed, reason = await confirm_intraday_momentum(self.alpaca, ticker, regime, conviction=conviction)
-        if not confirmed:
-            logger.info(f"Entry BLOCKED for {ticker}: intraday momentum failed — {reason}")
-            return False
+        if is_short:
+            # ── SHORT path ────────────────────────────────────────────────
+            can, reason = self.risk.can_short(regime)
+            if not can:
+                logger.info(f"Short BLOCKED for {ticker}: {reason}")
+                return False
+
+            # Cap on concurrent shorts
+            short_positions = [p for p in open_positions if p.get("side") == "short"]
+            max_shorts = self.risk.max_short_positions(regime)
+            if len(short_positions) >= max_shorts:
+                logger.info(f"Short BLOCKED for {ticker}: already at max {max_shorts} short positions")
+                return False
+
+            # Min conviction for shorts (regime-specific)
+            min_short_conv = self.risk.short_conf_threshold(regime)
+            if conviction < min_short_conv:
+                logger.info(f"Short BLOCKED for {ticker}: conviction {conviction:.2f} < min {min_short_conv:.2f} for {regime}")
+                return False
+
+            # Alpaca shortable/ETB check
+            shortable = await self.alpaca.is_asset_shortable(ticker)
+            if not shortable:
+                logger.info(f"Short BLOCKED for {ticker}: not shortable or not easy-to-borrow")
+                return False
+
+            # Intraday short momentum gate
+            confirmed, mom_reason = await confirm_short_momentum(self.alpaca, ticker, regime, conviction=conviction)
+            if not confirmed:
+                logger.info(f"Short BLOCKED for {ticker}: short momentum failed — {mom_reason}")
+                return False
+        else:
+            # ── LONG path ─────────────────────────────────────────────────
+            confirmed, mom_reason = await confirm_intraday_momentum(self.alpaca, ticker, regime, conviction=conviction)
+            if not confirmed:
+                logger.info(f"Entry BLOCKED for {ticker}: intraday momentum failed — {mom_reason}")
+                return False
 
         entry_price = float(plan.get("entry_price", md.get("price", 0)))
         stop_loss = float(plan.get("stop_loss", 0))
         take_profit = float(plan.get("take_profit", 0))
 
-        # ── Default stop from ATR if LLM didn't provide one ─────────────────
-        if stop_loss <= 0 or stop_loss >= entry_price:
-            atr = float(md.get("atr", 0))
-            atr_pct = float(md.get("atr_pct", 0))
-            if atr > 0:
-                stop_loss = round(entry_price - 2.0 * atr, 2)
-            elif atr_pct > 0:
-                stop_loss = round(entry_price * (1 - 2.0 * atr_pct / 100), 2)
-            else:
-                stop_loss = round(entry_price * 0.95, 2)   # 5% default
-            logger.info(f"{ticker}: LLM stop missing, using ATR-based default SL=${stop_loss:.2f}")
+        atr = float(md.get("atr", 0))
+        atr_pct = float(md.get("atr_pct", 0))
 
-        size = self.risk.calculate_position_size(
-            portfolio_value=portfolio_value,
-            entry_price=entry_price,
-            stop_price=stop_loss,
-            regime=regime,
-            confidence=conviction,
-        )
+        if is_short:
+            # ── Short stop: ABOVE entry (buy-to-cover stop) ──────────────
+            if stop_loss <= 0 or stop_loss <= entry_price:
+                if atr > 0:
+                    stop_loss = round(entry_price + 2.0 * atr, 2)
+                elif atr_pct > 0:
+                    stop_loss = round(entry_price * (1 + 2.0 * atr_pct / 100), 2)
+                else:
+                    stop_loss = round(entry_price * 1.05, 2)   # 5% above
+                logger.info(f"{ticker}: SHORT stop missing/invalid, using ATR-based default SL=${stop_loss:.2f}")
+
+            size = self.risk.calculate_short_size(
+                portfolio_value=portfolio_value,
+                entry_price=entry_price,
+                stop_price=stop_loss,
+                regime=regime,
+                confidence=conviction,
+            )
+        else:
+            # ── Long stop: BELOW entry ────────────────────────────────────
+            if stop_loss <= 0 or stop_loss >= entry_price:
+                if atr > 0:
+                    stop_loss = round(entry_price - 2.0 * atr, 2)
+                elif atr_pct > 0:
+                    stop_loss = round(entry_price * (1 - 2.0 * atr_pct / 100), 2)
+                else:
+                    stop_loss = round(entry_price * 0.95, 2)   # 5% default
+                logger.info(f"{ticker}: LLM stop missing, using ATR-based default SL=${stop_loss:.2f}")
+
+            size = self.risk.calculate_position_size(
+                portfolio_value=portfolio_value,
+                entry_price=entry_price,
+                stop_price=stop_loss,
+                regime=regime,
+                confidence=conviction,
+            )
+
         if size <= 0:
-            logger.info(f"Entry BLOCKED for {ticker}: position size 0 (px=${entry_price:.2f}, sl=${stop_loss:.2f}, conv={conviction:.2f})")
+            logger.info(f"Entry BLOCKED for {ticker}: position size 0 (px=${entry_price:.2f}, sl=${stop_loss:.2f}, conv={conviction:.2f}, {'short' if is_short else 'long'})")
             return False
 
-        order = await self.alpaca.submit_market_order(symbol=ticker, qty=size, side="buy")
+        order = await self.alpaca.submit_market_order(symbol=ticker, qty=size, side=side)
         if not order.get("id"):
             return False
 
-        # ── Cancel any existing stop orders for this ticker first ────────
+        # ── Cancel existing orphan stop orders for this ticker ───────────
         existing_stops = await self.alpaca.get_orders_for_symbol(ticker, status="open")
+        stop_side = "buy" if is_short else "sell"
         for old_order in existing_stops:
-            if old_order.get("type") == "stop" and old_order.get("side") == "sell":
+            if old_order.get("type") == "stop" and old_order.get("side") == stop_side:
                 cancelled = await self.alpaca.cancel_order(old_order["id"])
                 if cancelled:
                     logger.info(f"{ticker}: cancelled orphan stop order {old_order['id'][:8]}")
 
+        # Brief pause so Alpaca paper API registers the market order fill
+        # before accepting a protective stop (avoids 403 Forbidden race condition)
+        await asyncio.sleep(1)
+
         stop_order = {}
-        if stop_loss > 0 and stop_loss < entry_price:
-            stop_order = await self.alpaca.submit_stop_order(symbol=ticker, qty=size, stop_price=stop_loss)
+        if is_short:
+            if stop_loss > 0 and stop_loss > entry_price:
+                stop_order = await self.alpaca.submit_stop_order(symbol=ticker, qty=size, stop_price=stop_loss, side="buy")
+        else:
+            if stop_loss > 0 and stop_loss < entry_price:
+                stop_order = await self.alpaca.submit_stop_order(symbol=ticker, qty=size, stop_price=stop_loss)
 
         trade_doc = {
             "ticker": ticker,
+            "direction": direction,
+            "side": side,
             "decision_id": result.get("decision_id"),
             "order_id": order.get("id"),
             "stop_order_id": stop_order.get("id"),
@@ -418,10 +533,13 @@ class TradingLoop:
         }
         await self.db.positions.insert_one(trade_doc)
         self.risk.record_trade(0)
-        logger.info(f"Trade entered: {ticker} x{size} @ ~${entry_price:.2f} (SL=${stop_loss:.2f}, TP=${take_profit:.2f}, conv={conviction:.2f})")
+        label = "Short entered" if is_short else "Trade entered"
+        logger.info(f"{label}: {ticker} x{size} @ ~${entry_price:.2f} (SL=${stop_loss:.2f}, TP=${take_profit:.2f}, conv={conviction:.2f}, dir={direction})")
         self.broadcast({
             "type": "trade_executed",
             "ticker": ticker,
+            "direction": direction,
+            "side": side,
             "size": size,
             "price": entry_price,
             "stop_loss": stop_loss,
@@ -447,10 +565,10 @@ class TradingLoop:
                 logger.info("[PRE-MARKET] No slots available — skipping scan")
                 return
 
-            # ── STEP 1: Morning intelligence brief (1 DEEP LLM call) ─────────
             brief = await run_morning_brief(
                 alpaca=self.alpaca,
-                pipeline=self.pipeline,
+                swarm_engine=self.swarm,
+                preset_loader=self.preset_loader,
                 regime_data=regime_data,
                 watchlist=BROAD_WATCHLIST,
             )
@@ -530,25 +648,40 @@ class TradingLoop:
                 logger.info("[PRE-MARKET] No candidates passed pre-filter")
                 return
 
-            # ── STEP 4: Batch pipeline (2 LLM calls) with morning brief context ──
-            portfolio_context = {
-                "open_positions": open_count,
-                "daily_pnl": self.risk.daily_pnl,
-                "regime": regime,
-                "portfolio_value": portfolio_value,
-                # Pass morning brief signals as extra context
-                "morning_stance": brief_stance,
-                "hot_sectors": brief_hot_sectors,
-                "session_sentiment": brief.get("session_sentiment", "") if brief else "",
-                "key_themes": brief.get("key_themes", []) if brief else [],
-                "macro_risks": brief.get("macro_risks", []) if brief else [],
-            }
-            results = await self.pipeline.run_batch(
-                candidates_with_data=batch_payload,
-                regime=regime,
-                regime_data=regime_data,
-                portfolio_context=portfolio_context,
-            )
+            # ── STEP 4: Swarm Evaluation (Parallel execution via Swarm Engine) ──
+            preset = self.preset_loader._presets.get("pretrade_committee_us")
+            results = []
+            if preset:
+                async def _eval_pm_candidate(c_payload):
+                    inputs = {
+                        "ticker": c_payload["ticker"],
+                        "price": c_payload["md"].get("price", 0),
+                        "regime": regime,
+                        "regime_confidence": regime_data.get("confidence", 0.5),
+                        "conviction": c_payload["bayesian_score"],
+                        "atr_pct": c_payload["md"].get("atr_pct", 0),
+                        "sector": c_payload["md"].get("sector", "unknown"),
+                        "days_to_earnings": c_payload["md"].get("days_to_earnings", 99),
+                    }
+                    advice = await self.swarm.run(preset=preset, inputs=inputs)
+                    
+                    # Merge SwarmAdvice into Bayesian prior
+                    dec = self.bayesian.decide(c_payload["md"], swarm_advice=advice)
+                    final_decision = "APPROVE" if dec.get("action") in ("proceed", "proceed_reduced") else "REJECT"
+                    final_conviction = dec.get("posterior", 0.5)
+                        
+                    return {
+                        "decision": final_decision,
+                        "ticker": c_payload["ticker"],
+                        "plan": {},
+                        "verdict": {"conviction_score": final_conviction},
+                        "decision_id": advice.run_id,
+                    }
+                    
+                results = await asyncio.gather(*[_eval_pm_candidate(c) for c in batch_payload], return_exceptions=True)
+                results = [r for r in results if not isinstance(r, Exception)]
+            else:
+                logger.warning("Preset 'pretrade_committee_us' not found, skipping Swarm evaluation")
 
             approved = []
             for result in results:

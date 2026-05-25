@@ -18,12 +18,19 @@ logger = logging.getLogger("moonshotx.risk")
 #   allow_longs      — whether to open new long positions
 #   daily_trade_mult — multiplier on base daily trade limit
 REGIME_PROFILES = {
-    "bull":          {"size_mult": 1.25, "target_pos_pct": 0.05, "regime_pos_mult": 1.00, "max_pos_cap": 25, "min_pos_floor": 6,  "scan_mult": 2.0, "allow_longs": True,  "daily_trade_mult": 1.5, "max_new_per_loop": 3},
-    "neutral":       {"size_mult": 1.00, "target_pos_pct": 0.07, "regime_pos_mult": 0.75, "max_pos_cap": 18, "min_pos_floor": 4,  "scan_mult": 2.0, "allow_longs": True,  "daily_trade_mult": 1.2, "max_new_per_loop": 2},
-    "fear":          {"size_mult": 0.70, "target_pos_pct": 0.10, "regime_pos_mult": 0.50, "max_pos_cap": 10, "min_pos_floor": 2,  "scan_mult": 1.5, "allow_longs": True,  "daily_trade_mult": 0.8, "max_new_per_loop": 2},
-    "choppy":        {"size_mult": 0.40, "target_pos_pct": 0.15, "regime_pos_mult": 0.40, "max_pos_cap": 8,  "min_pos_floor": 1,  "scan_mult": 1.5, "allow_longs": True,  "daily_trade_mult": 0.6, "max_new_per_loop": 1},
-    "bear_mode":     {"size_mult": 0.30, "target_pos_pct": 0.20, "regime_pos_mult": 0.25, "max_pos_cap": 4,  "min_pos_floor": 0,  "scan_mult": 1.0, "allow_longs": False, "daily_trade_mult": 0.5, "max_new_per_loop": 0},
-    "extreme_fear":  {"size_mult": 0.00, "target_pos_pct": 1.00, "regime_pos_mult": 0.00, "max_pos_cap": 0,  "min_pos_floor": 0,  "scan_mult": 0.0, "allow_longs": False, "daily_trade_mult": 0.0, "max_new_per_loop": 0},
+    # allow_shorts / max_short_pos / short_conf / short_size_mult / max_new_shorts_per_loop
+    # bull:    NO shorts — squeeze risk, trend works against shorts
+    # neutral: selective shorts, 1 position, high conviction
+    # fear:    primary short window, 2 positions, standard conviction
+    # choppy:  cautious shorts only, 1 position, very high conviction
+    # bear:    main shorting regime, up to 4 positions
+    # x-fear:  NO shorts — gaps, halts, liquidity collapses
+    "bull":         {"size_mult": 1.25, "target_pos_pct": 0.05, "regime_pos_mult": 1.00, "max_pos_cap": 25, "min_pos_floor": 6, "scan_mult": 2.0, "allow_longs": True,  "daily_trade_mult": 1.5, "max_new_per_loop": 3, "allow_shorts": False, "max_short_pos": 0, "short_conf": 1.0,  "short_size_mult": 0.0, "max_new_shorts_per_loop": 0},
+    "neutral":      {"size_mult": 1.00, "target_pos_pct": 0.07, "regime_pos_mult": 0.75, "max_pos_cap": 18, "min_pos_floor": 4, "scan_mult": 2.0, "allow_longs": True,  "daily_trade_mult": 1.2, "max_new_per_loop": 2, "allow_shorts": True,  "max_short_pos": 1, "short_conf": 0.80, "short_size_mult": 0.6, "max_new_shorts_per_loop": 1},
+    "fear":         {"size_mult": 0.70, "target_pos_pct": 0.10, "regime_pos_mult": 0.50, "max_pos_cap": 10, "min_pos_floor": 2, "scan_mult": 1.5, "allow_longs": True,  "daily_trade_mult": 0.8, "max_new_per_loop": 2, "allow_shorts": True,  "max_short_pos": 2, "short_conf": 0.78, "short_size_mult": 0.8, "max_new_shorts_per_loop": 1},
+    "choppy":       {"size_mult": 0.40, "target_pos_pct": 0.15, "regime_pos_mult": 0.40, "max_pos_cap": 8,  "min_pos_floor": 1, "scan_mult": 1.5, "allow_longs": True,  "daily_trade_mult": 0.6, "max_new_per_loop": 1, "allow_shorts": True,  "max_short_pos": 1, "short_conf": 0.85, "short_size_mult": 0.5, "max_new_shorts_per_loop": 1},
+    "bear_mode":    {"size_mult": 0.30, "target_pos_pct": 0.20, "regime_pos_mult": 0.25, "max_pos_cap": 4,  "min_pos_floor": 0, "scan_mult": 1.0, "allow_longs": False, "daily_trade_mult": 0.5, "max_new_per_loop": 0, "allow_shorts": True,  "max_short_pos": 4, "short_conf": 0.75, "short_size_mult": 1.0, "max_new_shorts_per_loop": 2},
+    "extreme_fear": {"size_mult": 0.00, "target_pos_pct": 1.00, "regime_pos_mult": 0.00, "max_pos_cap": 0,  "min_pos_floor": 0, "scan_mult": 0.0, "allow_longs": False, "daily_trade_mult": 0.0, "max_new_per_loop": 0, "allow_shorts": False, "max_short_pos": 0, "short_conf": 1.0,  "short_size_mult": 0.0, "max_new_shorts_per_loop": 0},
 }
 
 # ── Base guardrails (scale with portfolio) ────────────────────────────────────
@@ -119,6 +126,71 @@ class RiskManager:
             return False, f"Longs blocked in {regime} regime"
 
         return True, "ok"
+
+    def can_short(self, regime: str) -> tuple[bool, str]:
+        """Check if short entries are allowed (parallel gate to can_trade for longs)."""
+        self._reset_daily()
+
+        if self.pause_until and datetime.now(timezone.utc) < self.pause_until:
+            return False, f"Consecutive loss pause until {self.pause_until.strftime('%H:%M')}"
+
+        if self.current_capital > 0 and self.initial_capital > 0:
+            daily_loss_pct = self.daily_pnl / self.initial_capital
+            if daily_loss_pct <= -BASE_CONFIG["max_daily_loss_pct"]:
+                return False, f"Daily loss limit hit ({daily_loss_pct:.1%})"
+
+            total_drawdown = (self.current_capital - self.initial_capital) / self.initial_capital
+            if total_drawdown <= -BASE_CONFIG["max_drawdown_pct"]:
+                return False, f"Max drawdown exceeded ({total_drawdown:.1%})"
+
+        p = _get_profile(regime)
+        if not p.get("allow_shorts", False):
+            return False, f"Shorts not allowed in {regime} regime"
+
+        return True, "ok"
+
+    def max_short_positions(self, regime: str) -> int:
+        """Maximum concurrent short positions allowed in this regime."""
+        return _get_profile(regime).get("max_short_pos", 0)
+
+    def max_new_shorts_per_loop(self, regime: str) -> int:
+        """Max new short entries per single loop cycle."""
+        return _get_profile(regime).get("max_new_shorts_per_loop", 0)
+
+    def short_conf_threshold(self, regime: str) -> float:
+        """Minimum LLM conviction score for a short to be executed."""
+        return _get_profile(regime).get("short_conf", 1.0)
+
+    def calculate_short_size(self, portfolio_value: float, entry_price: float, stop_price: float, regime: str, confidence: float = 0.7) -> int:
+        """Position size for a short. Stop is ABOVE entry (stop_price > entry_price)."""
+        p = _get_profile(regime)
+        short_mult = p.get("short_size_mult", 0.0)
+        if short_mult == 0.0 or entry_price <= 0 or stop_price <= entry_price:
+            return 0
+
+        if confidence >= 0.90:
+            conf_mult = 1.5
+        elif confidence >= 0.80:
+            conf_mult = 1.2
+        elif confidence >= 0.70:
+            conf_mult = 1.0
+        else:
+            conf_mult = 0.6
+
+        risk_pct = BASE_CONFIG["risk_per_trade_pct"] * short_mult * conf_mult
+        dollar_risk = portfolio_value * risk_pct
+        stop_distance = abs(stop_price - entry_price) / entry_price
+        if stop_distance < 0.005:
+            stop_distance = 0.05
+
+        raw_value = dollar_risk / stop_distance
+        max_value = portfolio_value * min(p.get("target_pos_pct", 0.10) * 0.8, 0.15)
+        position_value = min(raw_value, max_value)
+        if position_value < BASE_CONFIG["min_position_value"]:
+            return 0
+        shares = int(position_value / entry_price)
+        logger.info(f"Short size: conv={confidence:.2f} short_mult={short_mult}x → ${position_value:,.0f} = {shares} shares @ ${entry_price:.2f} (stop=${stop_price:.2f})")
+        return max(1, shares)
 
     def can_add_position(self, regime: str, open_count: int, portfolio_value: float = 0) -> bool:
         return open_count < self.max_positions(regime, portfolio_value)

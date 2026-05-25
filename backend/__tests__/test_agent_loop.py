@@ -1,11 +1,11 @@
 import pytest
 import asyncio
-from backend.agent.providers import StubChatLLM
-from backend.agent.tools import ToolRegistry
-from backend.agent.context import ContextBuilder
-from backend.agent.trace import TraceWriter
-from backend.agent.memory import WorkspaceMemory
-from backend.agent.loop import AgentLoop, _token_estimate
+from agent.providers import StubChatLLM
+from agent.tools import ToolRegistry
+from agent.context import ContextBuilder
+from agent.trace import TraceWriter
+from agent.memory import WorkspaceMemory
+from agent.loop import AgentLoop, _token_estimate
 
 @pytest.mark.asyncio
 async def test_loop_completes_within_iterations():

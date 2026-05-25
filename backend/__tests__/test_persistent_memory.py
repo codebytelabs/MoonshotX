@@ -1,5 +1,5 @@
 import tempfile, pathlib
-from backend.agent.persistent_memory import PersistentMemory
+from agent.persistent_memory import PersistentMemory
 
 def test_save_recall_forget():
     with tempfile.TemporaryDirectory() as d:

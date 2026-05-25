@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>v7 Framework — 9 Controls Audit</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: #FAFAFA; color: #1A1A1A; font-family: 'Calibri', 'Helvetica Neue', sans-serif; line-height: 1.5; }
+  body { max-width: 1100px; margin: 0 auto; padding: 40px 30px 80px; }
+
+  .top-dots { text-align: center; margin-bottom: 18px; }
+  .top-dots span { display: inline-block; width: 8px; height: 8px; background: #D4A017; border-radius: 50%; margin: 0 4px; }
+  h1 { font-family: Georgia, serif; font-size: 32px; font-weight: bold; color: #1A2B5C; text-align: center; margin-bottom: 10px; }
+  .subtitle { font-family: Georgia, serif; font-style: italic; font-size: 16px; color: #D4A017; text-align: center; margin-bottom: 8px; }
+  .meta { font-size: 12px; color: #6B6B6B; text-align: center; font-style: italic; margin-bottom: 30px; }
+
+  .intro { background: #FFF; border-left: 4px solid #D4A017; padding: 18px 22px; margin-bottom: 32px; font-size: 14px; color: #3D3D3D; }
+  .intro strong { color: #1A2B5C; }
+  .intro p { margin-bottom: 10px; }
+  .intro p:last-child { margin-bottom: 0; }
+
+  /* Summary table */
+  .summary { background: #FFF; border-radius: 4px; margin-bottom: 36px; padding: 22px; box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+  .summary h2 { font-family: Georgia, serif; font-size: 18px; font-weight: bold; color: #1A2B5C; margin-bottom: 14px; }
+  table.audit-summary { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.audit-summary th { text-align: left; font-size: 10px; letter-spacing: 3px; text-transform: uppercase; color: #6B6B6B; font-weight: bold; padding: 10px 12px; border-bottom: 1px solid #D4C9A8; background: #F4EFE0; }
+  table.audit-summary td { padding: 10px 12px; border-bottom: 1px solid #E5E5E5; vertical-align: top; }
+  table.audit-summary tr:last-child td { border-bottom: none; }
+  table.audit-summary .ctrl-cell { font-family: Georgia, serif; font-weight: bold; color: #1A2B5C; white-space: nowrap; }
+  table.audit-summary .verdict { font-weight: bold; white-space: nowrap; }
+  .verdict-pass { color: #2A6F4D; }
+  .verdict-partial { color: #D97706; }
+  .verdict-gap { color: #A31621; }
+
+  /* Group sections */
+  .group { margin-bottom: 32px; }
+  .group-header { display: flex; align-items: baseline; gap: 14px; margin-bottom: 6px; }
+  .group-label { font-size: 11px; font-weight: bold; letter-spacing: 4px; text-transform: uppercase; color: #6B6B6B; }
+  .group-title { font-family: Georgia, serif; font-size: 22px; font-weight: bold; color: #1A2B5C; }
+  .group-desc { font-size: 13px; font-style: italic; color: #6B6B6B; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1.5px solid #D4A017; }
+
+  /* Control audit cards */
+  .control { background: #FFF; border-radius: 4px; margin-bottom: 14px; padding: 0; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.06); position: relative; }
+  .control-bar { width: 6px; position: absolute; left: 0; top: 0; bottom: 0; }
+  .control-content { padding: 18px 22px 18px 32px; }
+
+  .control-head { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }
+  .control-letter { font-family: Georgia, serif; font-size: 28px; font-weight: bold; line-height: 1; }
+  .control-name { font-family: Georgia, serif; font-size: 18px; font-weight: bold; color: #1A2B5C; }
+  .verdict-badge { margin-left: auto; padding: 4px 14px; border-radius: 3px; font-size: 11px; font-weight: bold; letter-spacing: 2px; text-transform: uppercase; }
+  .verdict-badge.pass { background: #E5EEE9; color: #2A6F4D; border: 1px solid #2A6F4D; }
+  .verdict-badge.partial { background: #FBEED8; color: #D97706; border: 1px solid #D97706; }
+  .verdict-badge.gap { background: #F4D8DA; color: #A31621; border: 1px solid #A31621; }
+
+  .audit-section { margin-bottom: 11px; }
+  .audit-section:last-child { margin-bottom: 0; }
+  .audit-section-label { font-size: 10px; font-weight: bold; letter-spacing: 3px; text-transform: uppercase; color: #9A9A9A; margin-bottom: 4px; }
+  .audit-section-body { font-size: 13px; color: #1A1A1A; line-height: 1.55; }
+  .audit-section-body code { font-family: Consolas, monospace; font-size: 12px; background: #F4EFE0; padding: 1px 5px; border-radius: 2px; }
+  .audit-section-body em { color: #6B6B6B; }
+  .audit-section-body ul { margin-left: 18px; margin-top: 4px; }
+  .audit-section-body li { margin-bottom: 3px; }
+
+  /* Per-control colors */
+  .ctrl-A .control-bar { background: #C44536; } .ctrl-A .control-letter { color: #C44536; }
+  .ctrl-B .control-bar { background: #2A6F4D; } .ctrl-B .control-letter { color: #2A6F4D; }
+  .ctrl-C .control-bar { background: #7A4CB5; } .ctrl-C .control-letter { color: #7A4CB5; }
+  .ctrl-D .control-bar { background: #D97706; } .ctrl-D .control-letter { color: #D97706; }
+  .ctrl-E .control-bar { background: #1E6091; } .ctrl-E .control-letter { color: #1E6091; }
+  .ctrl-F .control-bar { background: #6B4E16; } .ctrl-F .control-letter { color: #6B4E16; }
+  .ctrl-G .control-bar { background: #A31621; } .ctrl-G .control-letter { color: #A31621; }
+  .ctrl-H .control-bar { background: #2D2D2D; } .ctrl-H .control-letter { color: #2D2D2D; }
+  .ctrl-I .control-bar { background: #1A5E63; } .ctrl-I .control-letter { color: #1A5E63; }
+
+  .closing { background: #1A2B5C; color: #FFF; padding: 24px 28px; border-radius: 4px; margin-top: 36px; }
+  .closing h2 { font-family: Georgia, serif; font-size: 18px; font-weight: bold; margin-bottom: 12px; color: #D4A017; }
+  .closing p { font-size: 14px; line-height: 1.6; margin-bottom: 10px; }
+  .closing p:last-child { margin-bottom: 0; }
+
+  footer { margin-top: 40px; font-size: 11px; color: #9A9A9A; text-align: center; font-style: italic; }
+
+  @media print {
+    body { background: #FFF; padding: 20px; }
+    .control, .summary { box-shadow: none; border: 1px solid #E5E5E5; page-break-inside: avoid; }
+    .closing { background: #FFF; color: #1A1A1A; border: 2px solid #1A2B5C; }
+    .closing h2 { color: #1A2B5C; }
+  }
+</style>
+</head>
+<body>
+
+<div class="top-dots"><span></span><span></span><span></span></div>
+<h1>v7 Framework — 9 Controls Audit</h1>
+<div class="subtitle">PASS / PARTIAL / GAP per control, with recommendations</div>
+<div class="meta">Reference document — editorial assessment. Companion to the framework reference.</div>
+
+<div class="intro">
+  <p><strong>What this audit is:</strong> A control-by-control assessment of how strong each of the nine anti-hallucination defenses currently is in v7. Each control gets a verdict — <span class="verdict-pass"><strong>PASS</strong></span>, <span class="verdict-partial"><strong>PARTIAL</strong></span>, or <span class="verdict-gap"><strong>GAP</strong></span> — with one or two recommendations for tightening if applicable.</p>
+  <p><strong>Editorial caveat:</strong> These assessments are made against the framework text alone, not against any specific live deployment. A "PASS" here means the v7 rule itself is sound — it does not guarantee any particular Claude session enforced the rule correctly. The framework's defense depends on both the rules being good (this audit) and the model executing them faithfully (a separate verification, run per analysis via the Final Verification block).</p>
+  <p><strong>How to use:</strong> Skim the summary table for a quick read on framework health. Read individual control sections for detail and recommendations. Use this when reviewing whether to upgrade a v7 rule, or when debugging why a specific output had a gap.</p>
+</div>
+
+<!-- Summary Table -->
+<div class="summary">
+  <h2>Audit summary</h2>
+  <table class="audit-summary">
+    <thead>
+      <tr>
+        <th style="width:12%">Control</th>
+        <th style="width:30%">Name</th>
+        <th style="width:12%">Verdict</th>
+        <th style="width:46%">One-line note</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td class="ctrl-cell">A</td><td>Source Discipline</td><td class="verdict verdict-pass">PASS</td><td>Fresh-fetch rule, citation requirements, and prior-session invalidation are all explicit and unambiguous.</td></tr>
+      <tr><td class="ctrl-cell">B</td><td>Number Discipline</td><td class="verdict verdict-pass">PASS</td><td>"No round numbers without source" and "no chart estimates" rules cover the dominant failure modes.</td></tr>
+      <tr><td class="ctrl-cell">C</td><td>Consensus Discipline</td><td class="verdict verdict-pass">PASS</td><td>Three-required-fields rule plus P/FCF (Fwd) hierarchy close the loophole where AI invents consensus.</td></tr>
+      <tr><td class="ctrl-cell">D</td><td>Short Interest Discipline</td><td class="verdict verdict-pass">PASS</td><td>5-tier hierarchy with FINRA primary and 2-week staleness flag is robust. Fintel paste accommodation is good.</td></tr>
+      <tr><td class="ctrl-cell">E</td><td>Price Discipline</td><td class="verdict verdict-pass">PASS</td><td>5-trading-day gap, two-source cross-check, explicit date statement — covers the failure space well.</td></tr>
+      <tr><td class="ctrl-cell">F</td><td>Flex Template Discipline</td><td class="verdict verdict-partial">PARTIAL</td><td>Strong on "no padding," but the line between structural non-applicability and convenient omission requires judgment.</td></tr>
+      <tr><td class="ctrl-cell">G</td><td>Contradiction Protocols</td><td class="verdict verdict-pass">PASS</td><td>10-Q-wins default, prior-quarter delta check, and news-conflict citation rules are clean.</td></tr>
+      <tr><td class="ctrl-cell">H</td><td>Stop &amp; Ask</td><td class="verdict verdict-pass">PASS</td><td>Four explicit triggers, three user-controlled outcomes. The framework's enforcement mechanism.</td></tr>
+      <tr><td class="ctrl-cell">I</td><td>Terminology Discipline</td><td class="verdict verdict-pass">PASS</td><td>Four exact labels with v6+ explicit-reason expansion. Major upgrade from earlier "NM"-as-default versions.</td></tr>
+    </tbody>
+  </table>
+  <p style="margin-top:14px; font-size:12px; color:#6B6B6B; font-style:italic">8 of 9 PASS. 1 PARTIAL (Control F). 0 GAPs. Framework is in strong shape; the F caveat is about enforcement margin, not rule wording.</p>
+</div>
+
+<!-- ============ GROUP 1: INPUTS ============ -->
+<div class="group">
+  <div class="group-header">
+    <span class="group-label">Inputs</span>
+    <span class="group-title">Where data comes from</span>
+  </div>
+  <div class="group-desc">Verifying sources before any number enters the analysis.</div>
+
+  <!-- Control A -->
+  <div class="control ctrl-A">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">A</span>
+        <span class="control-name">Source Discipline</span>
+        <span class="verdict-badge pass">Pass</span>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Why PASS</div>
+        <div class="audit-section-body">All three pillars of the rule are explicit and unambiguous in the framework text:
+          <ul>
+            <li>Ground Rule 3 explicitly states "URLs and data from prior-session fetches are not valid even if the URL is the same — refetch and re-cite with a current access date."</li>
+            <li>Citation requirements specify full URL plus access date.</li>
+            <li>Ground Rule 5 forbids "answering from memory for any number."</li>
+          </ul>
+          The rule covers the dominant AI failure mode (recalling stale figures from training or prior sessions) and provides a verifiable check (every cell has a URL + access date).
+        </div>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Recommendation</div>
+        <div class="audit-section-body">None required. <em>Optional refinement:</em> consider adding a rule that the access date stamp must be within the same calendar day as the analysis publication — currently allowed to be older if the URL was fetched earlier in the session. Edge case, low priority.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Control D -->
+  <div class="control ctrl-D">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">D</span>
+        <span class="control-name">Short Interest Discipline</span>
+        <span class="verdict-badge pass">Pass</span>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Why PASS</div>
+        <div class="audit-section-body">The 5-tier hierarchy is well-designed:
+          <ul>
+            <li>Primary: FINRA bi-monthly settlement, with both settlement AND publication dates required.</li>
+            <li>2-week staleness flag is explicit (older than 2 weeks → <code>⚠️ Est.</code>).</li>
+            <li>Fintel.io paste accommodation is forward-thinking — recognizes that paid third-party tools may be more current than the user's bi-monthly snapshot.</li>
+            <li>Aggregator fallback last, always flagged.</li>
+            <li>Explicit prohibition on extrapolating between settlement dates closes the most common short-interest fabrication path.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Recommendation</div>
+        <div class="audit-section-body">None required. The rule is unusually well-thought-out for what's typically a sloppy area in financial AI.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Control E -->
+  <div class="control ctrl-E">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">E</span>
+        <span class="control-name">Price Discipline</span>
+        <span class="verdict-badge pass">Pass</span>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Why PASS</div>
+        <div class="audit-section-body">Three converging constraints close the failure space:
+          <ul>
+            <li>Today's date and price date both stated explicitly at the top of Section C.</li>
+            <li>Gap must be ≤ 5 trading days (Ground Rule 2 mandates re-search if exceeded).</li>
+            <li>Cross-check against two sources when the price drives valuation (validation checklist).</li>
+          </ul>
+          The rule was tightened in v3 to fix the "today's date doesn't equal price date" loophole — that fix is preserved in v7.
+        </div>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Recommendation</div>
+        <div class="audit-section-body">None required.</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ GROUP 2: NUMBERS ============ -->
+<div class="group">
+  <div class="group-header">
+    <span class="group-label">Numbers</span>
+    <span class="group-title">How data is handled</span>
+  </div>
+  <div class="group-desc">Discipline applied to every figure that reaches the page.</div>
+
+  <!-- Control B -->
+  <div class="control ctrl-B">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">B</span>
+        <span class="control-name">Number Discipline</span>
+        <span class="verdict-badge pass">Pass</span>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Why PASS</div>
+        <div class="audit-section-body">Two strong rules cover the dominant number-fabrication paths:
+          <ul>
+            <li>Ground Rule 7: "No round numbers without a source." Forbids "<code>~$2.5B</code>"-style approximations explicitly.</li>
+            <li>Ground Rule 8: "Do not estimate numbers from charts or images." Forbids reading bar heights or pixel positions as data.</li>
+            <li>Plus: derivation footnotes required for every computed figure (margins, TTM sums, EV).</li>
+          </ul>
+          The "Validation checklist — run before publishing" section adds re-derivation requirements (margins re-derived from underlying $ figures, QoQ/YoY recomputed) which catches arithmetic errors after the fact.
+        </div>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Recommendation</div>
+        <div class="audit-section-body">None required.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Control C -->
+  <div class="control ctrl-C">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">C</span>
+        <span class="control-name">Consensus Discipline</span>
+        <span class="verdict-badge pass">Pass</span>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Why PASS</div>
+        <div class="audit-section-body">The three-required-fields rule (source / date / analyst count) closes what is empirically AI's worst failure mode in finance. Plus the v6-added P/FCF (Fwd) derivation hierarchy adds a backstop for the second most common fabrication path:
+          <ul>
+            <li>First choice: management's stated FCF guide</li>
+            <li>Second choice: sourced consensus with full attribution</li>
+            <li>Third choice: Missing Data</li>
+            <li>Explicit prohibition on proxying Fwd FCF from "Adj EBITDA guide minus implied capex" — a common AI hallucination path that produces a fabricated number that wears the costume of a guide.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Recommendation</div>
+        <div class="audit-section-body">None required. <em>Optional refinement:</em> the same three-required-fields rule could be extended to Fwd Revenue (which currently feeds EV/Sales) — currently the framework permits "management guide first, consensus second" but does not explicitly require the analyst count for the consensus fallback. A small tightening would make Section C consensus rules uniform.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Control F -->
+  <div class="control ctrl-F">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">F</span>
+        <span class="control-name">Flex Template Discipline</span>
+        <span class="verdict-badge partial">Partial</span>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Why PARTIAL</div>
+        <div class="audit-section-body">The rule is correctly written: omission is permitted only for structural non-applicability, never to hide unflattering numbers ("Do NOT omit rows just because the number is unflattering"). The rule explicitly forbids padding tables with all-Missing-Data rows.
+
+        <p style="margin-top:10px">The PARTIAL flag is about the <strong>enforcement margin</strong>: the line between "structurally non-applicable" and "convenient omission" requires judgment. For obvious cases (clinical-stage biotech with no cash flow statement → omit FCF row) the rule is bright. For edge cases the rule depends on the model accurately representing why a row was omitted in the Pre-Publication Self-Check.</p>
+
+        Examples where the line is fuzzy:
+          <ul>
+            <li>A company that historically reported Gross Margin but stopped this quarter — is that "structural non-applicability" (omit) or "they stopped disclosing" (use Not Disclosed)?</li>
+            <li>A loss-maker whose operating margin became "Not Meaningful" — is the row omitted under flex rules, or kept with the explicit-reason label?</li>
+          </ul>
+        </div>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Recommendation</div>
+        <div class="audit-section-body">Add a tiebreaker rule: <em>"In any case where it is unclear whether a row should be omitted (flex) or kept with a label (Missing Data / Not Disclosed / explicit reason), default to keeping the row with the most specific applicable label. Omission is reserved for cases where the metric is structurally meaningless for the company type — not for cases where the company simply chose not to report this quarter."</em>
+        <p style="margin-top:8px">This pushes ambiguity toward visibility (kept rows with labels) rather than invisibility (omitted rows), which is more aligned with the framework's overall transparency stance.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ GROUP 3: PROCESS ============ -->
+<div class="group">
+  <div class="group-header">
+    <span class="group-label">Process</span>
+    <span class="group-title">What happens during &amp; after</span>
+  </div>
+  <div class="group-desc">Conflict resolution, gap detection, output discipline.</div>
+
+  <!-- Control G -->
+  <div class="control ctrl-G">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">G</span>
+        <span class="control-name">Contradiction Protocols</span>
+        <span class="verdict-badge pass">Pass</span>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Why PASS</div>
+        <div class="audit-section-body">All three contradiction types have explicit handling rules:
+          <ul>
+            <li><strong>Deck vs 10-Q:</strong> 10-Q wins by default (it's the legal filing). Deck error flagged.</li>
+            <li><strong>News source conflict:</strong> Both sources cited, chosen one named with reasoning. If unresolvable, Missing Data.</li>
+            <li><strong>Prior-quarter restatement:</strong> Mandatory delta check in the Pre-Publication Self-Check. Restatements flagged with delta amount and stated reason.</li>
+          </ul>
+          The prior-quarter delta check is unusual for AI-assisted finance work — most systems silently use the new figure. This is a real defense against the Under-Armour-style restatement failure mode.
+        </div>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Recommendation</div>
+        <div class="audit-section-body">None required.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Control H -->
+  <div class="control ctrl-H">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">H</span>
+        <span class="control-name">Stop &amp; Ask</span>
+        <span class="verdict-badge pass">Pass</span>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Why PASS</div>
+        <div class="audit-section-body">Four explicit trigger conditions are spelled out:
+          <ul>
+            <li>Headline metric Missing Data or <code>⚠️ Est.</code> (with structural-non-applicability exception)</li>
+            <li>Two or more standard rows in Section A would need Missing Data after flex rule</li>
+            <li>Reconciliation conflict cannot be resolved with 10-Q-wins rule</li>
+            <li>Material news fact has unresolvable conflict between two primary sources</li>
+          </ul>
+          And three explicit user choices when triggered: (a) publish with gaps flagged, (b) wait for additional filings, (c) accept best-effort estimates with explicit reasoning.
+
+        <p style="margin-top:10px">The choice rests with the user, not the model. This is the framework's enforcement mechanism — without H, the other 8 controls would be cosmetic. The rule wording is unambiguous.</p>
+        </div>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Recommendation</div>
+        <div class="audit-section-body">None required. <em>Optional refinement:</em> a fifth trigger could be added for "any cell I cannot trace to a fetched document" surfacing in the Final Verification pass — currently those cells are downgraded to Missing Data automatically rather than triggering a halt. The current behavior is reasonable (downgrade, then republish row), but a halt option for batch-untraceable cases might be worth considering.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Control I -->
+  <div class="control ctrl-I">
+    <div class="control-bar"></div>
+    <div class="control-content">
+      <div class="control-head">
+        <span class="control-letter">I</span>
+        <span class="control-name">Terminology Discipline</span>
+        <span class="verdict-badge pass">Pass</span>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Why PASS</div>
+        <div class="audit-section-body">Four exact labels with explicit, mutually-exclusive definitions:
+          <ul>
+            <li><code>Missing Data</code> — not found in primary sources after good-faith search</li>
+            <li><code>Not Disclosed</code> — company exists, was asked, chose not to disclose</li>
+            <li><code>Not Meaningful</code> — math is genuinely ambiguous, no clearer reason fits</li>
+            <li><code>⚠️ Est.</code> — derived or aggregator-sourced</li>
+          </ul>
+          The v6 evolution is critical: previously "NM" was used as a default for Section C ratios that didn't compute; v6 forbids this and requires the actual reason ("Negative TTM EPS," "Fwd FCF not guided / no consensus sourced," etc.). This was a major upgrade — the bare "NM" label was hiding signal.
+        </div>
+      </div>
+      <div class="audit-section">
+        <div class="audit-section-label">Recommendation</div>
+        <div class="audit-section-body">None required. The pre-v6 "NM" failure mode is fully closed in v7.</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ CLOSING ============ -->
+<div class="closing">
+  <h2>Audit verdict</h2>
+  <p><strong>Overall: 8 PASS, 1 PARTIAL, 0 GAPs.</strong> The v7 framework is in strong shape. Every control has explicit rules with verifiable enforcement.</p>
+  <p>The single PARTIAL (Control F — Flex Template) is about enforcement margin, not rule wording. The recommended tightening — defaulting ambiguous cases toward visible labels rather than invisible omission — is a small change that would make the rule's intent unambiguous.</p>
+  <p style="margin-top:14px">No GAPs were identified. The framework's evolution from v1 → v7 has progressively closed the dominant AI hallucination failure modes in finance: stale-source recall (A, fixed at v1), round-number fabrication (B, fixed at v3), consensus invention (C, hardened at v6), short-interest extrapolation (D, fixed at v4), price staleness (E, fixed at v3), padded tables (F, fixed at v4), silent restatements (G, fixed at v3), confident-but-wrong publication (H, fixed at v2), and ambiguous "NM" labels (I, fixed at v6).</p>
+  <p style="margin-top:14px"><em>This audit is editorial. The framework's actual defense in any given session depends on the model executing these rules faithfully — verified per-analysis via the Final Verification block, not via this audit document.</em></p>
+</div>
+
+<footer>
+  Audit document. Companion to <code>framework_ai_hallucination_controls_reference_only.html</code>. Editorial assessment of v7 rule strength.
+</footer>
+
+</body>
+</html>
