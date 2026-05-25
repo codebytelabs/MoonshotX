@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import time
+import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Ensure backend is importable
@@ -144,6 +145,7 @@ def test_deep_analysis_parsing():
 
 # ── Test 4: run_batch output schema matches run() schema ─────────────────────
 
+@pytest.mark.asyncio
 async def test_run_batch_schema():
     """Mock LLM calls and verify run_batch returns correct schema."""
     pipe = AgentPipeline(llm_api_key="test-key")
