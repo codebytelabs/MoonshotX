@@ -1,0 +1,10 @@
+{
+  "run_id": "test-1",
+  "goal": "Hello",
+  "final_text": "Final answer: done",
+  "cost_usd": 0.0,
+  "iterations": 1,
+  "latency_ms": 0,
+  "tool_calls": 0,
+  "compactions": 0
+}

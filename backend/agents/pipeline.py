@@ -450,7 +450,7 @@ Respond ONLY with this JSON:
             "bay": round(md.get("bayesian_score", 0.5), 2),
         }
 
-    # Regime-adaptive confidence thresholds for batch screening
+    # Regime-adaptive confidence thresholds for batch screening (longs)
     _SCREEN_CONF_THRESHOLDS = {
         "bull": 0.55, "neutral": 0.65, "fear": 0.78, "choppy": 0.80,
         "bear_mode": 0.90, "extreme_fear": 1.0,
@@ -458,6 +458,15 @@ Respond ONLY with this JSON:
     _SCREEN_MAX_PASS = {
         "bull": 5, "neutral": 4, "fear": 2, "choppy": 2,
         "bear_mode": 1, "extreme_fear": 0,
+    }
+    # Regime-adaptive confidence thresholds for short screening (bearish signals)
+    _SHORT_CONF_THRESHOLDS = {
+        "bull": 1.0, "neutral": 0.80, "fear": 0.78, "choppy": 0.85,
+        "bear_mode": 0.75, "extreme_fear": 1.0,
+    }
+    _SHORT_MAX_PASS = {
+        "bull": 0, "neutral": 1, "fear": 2, "choppy": 1,
+        "bear_mode": 4, "extreme_fear": 0,
     }
 
     async def _batch_screen(self, candidates: list[dict], regime: str, regime_data: dict) -> list[dict]:
@@ -475,12 +484,21 @@ Respond ONLY with this JSON:
             "choppy": "VERY selective — need extreme clarity",
         }.get(regime, "selective")
 
+        short_conf = self._SHORT_CONF_THRESHOLDS.get(regime, 1.0)
+        short_max = self._SHORT_MAX_PASS.get(regime, 0)
+        allow_shorts = short_max > 0
+
+        direction_note = (
+            f"\n- Also flag BEARISH short candidates (signal=BEARISH) — max {short_max} shorts, conf>={short_conf}"
+            if allow_shorts else ""
+        )
+
         sys_p = (
             "You are MoonshotX Batch Screener. You receive an array of stock candidates with "
             "technical indicators and return a filtered shortlist of the best trading opportunities. "
             "Be selective — only pass stocks with a clear edge. Return ONLY valid JSON."
         )
-        user_p = f"""Screen these {len(candidates)} candidates for short-term long entries.
+        user_p = f"""Screen these {len(candidates)} candidates for short-term trading opportunities.
 
 Market context: regime={regime}, VIX={regime_data.get('vix', 20):.1f}, F&G={regime_data.get('fear_greed', 50):.0f}/100
 
@@ -490,14 +508,15 @@ Candidates (compact):
 Key: sym=ticker, px=price, rsi=RSI14, ema_bull=EMA9>EMA21, mom5/mom20=momentum%, vol_r=volume ratio, atr=ATR$, atr_pct=ATR%, bay=bayesian score
 
 RULES:
-- PASS only stocks with genuine bullish edge (momentum, volume, trend alignment)
-- REJECT overbought (RSI>75), weak momentum, low volume, bearish trend
+- BULLISH (long): momentum up, RSI 40-70, EMA bullish, volume ratio >1.0, positive mom5/mom20
+- REJECT longs: overbought (RSI>75), downtrend, low volume, negative momentum
 - Regime is {regime} — be {selectivity}
-- Maximum {max_pass} passes (fewer is better in this regime)
-- Confidence must be very high to pass (>= {conf_threshold})
+- Maximum {max_pass} BULLISH passes (fewer is better in this regime)
+- Long confidence must be >= {conf_threshold}{direction_note}
+- For BEARISH: RSI overbought or falling (>60), EMA bearish or breaking down, negative mom5, high ATR
 
 Return ONLY this JSON array (empty array if nothing passes):
-[{{"sym":"TICKER","signal":"BULLISH","conf":0.0-1.0,"edge":"one-line reason"}}]"""
+[{{"sym":"TICKER","signal":"BULLISH" or "BEARISH","conf":0.0-1.0,"edge":"one-line reason"}}]"""
 
         result = await self._call_llm(sys_p, user_p, QUICK_MODEL, timeout=30, max_tokens=2048)
         if isinstance(result, dict):
@@ -509,11 +528,17 @@ Return ONLY this JSON array (empty array if nothing passes):
         else:
             shortlist = []
 
-        # Filter by regime-specific confidence threshold and cap
-        passed = [s for s in shortlist if s.get("signal") == "BULLISH" and float(s.get("conf", 0)) >= conf_threshold]
-        passed = passed[:max_pass]  # enforce max passes for this regime
+        # Filter longs and shorts separately with regime-appropriate thresholds
+        longs = [s for s in shortlist if s.get("signal") == "BULLISH" and float(s.get("conf", 0)) >= conf_threshold]
+        shorts = [s for s in shortlist if s.get("signal") == "BEARISH" and float(s.get("conf", 0)) >= short_conf] if allow_shorts else []
+        longs = longs[:max_pass]
+        shorts = shorts[:short_max]
+        # Tag direction on each item
+        for s in longs:  s["direction"] = "LONG"
+        for s in shorts: s["direction"] = "SHORT"
+        passed = longs + shorts
         tickers_passed = [s.get("sym") for s in passed]
-        logger.info(f"[BATCH SCREEN] {len(candidates)} candidates → {len(passed)} passed (regime={regime}, conf>={conf_threshold}, max={max_pass}): {tickers_passed}")
+        logger.info(f"[BATCH SCREEN] {len(candidates)} candidates → {len(longs)} longs + {len(shorts)} shorts passed (regime={regime}): {tickers_passed}")
         self.broadcast({"type": "batch_screen_complete", "passed": tickers_passed, "ts": datetime.now(timezone.utc).isoformat()})
         return passed
 
@@ -541,6 +566,7 @@ Return ONLY this JSON array (empty array if nothing passes):
                 "atr_pct": round(md.get("atr_pct", 0), 2),
                 "screen_conf": s.get("conf", 0.7),
                 "screen_edge": s.get("edge", ""),
+                "direction": s.get("direction", "LONG"),
             })
 
         compact = json.dumps(detailed, separators=(",", ":"))
@@ -555,19 +581,19 @@ Return ONLY this JSON array (empty array if nothing passes):
 Market: regime={regime}, VIX={regime_data.get('vix', 20):.1f}, F&G={regime_data.get('fear_greed', 50):.0f}/100
 Portfolio: {portfolio_context.get('open_positions', 0)} open positions, daily_pnl=${portfolio_context.get('daily_pnl', 0):.2f}, value=${portfolio_context.get('portfolio_value', 0):,.0f}
 
-Stocks:
+Stocks (direction field: LONG=long entry, SHORT=short entry):
 {compact}
 
-For EACH stock, analyze:
-1. Bull case vs bear case (2 sentences each)
-2. Entry plan: stop_loss = 1.5× ATR below price, take_profit = 2.5× risk above price
-3. Risk assessment and final decision
+For EACH stock, analyze based on its direction:
+- LONG: stop_loss = entry_price - 1.5×ATR (below), take_profit = entry_price + 2.5×risk (above)
+- SHORT: stop_loss = entry_price + 1.5×ATR (above entry — buy-to-cover stop), take_profit = entry_price - 2.5×risk (below — cover target)
 
-APPROVE only if: clear directional edge + favorable risk/reward (R:R >= 1.67) + regime-appropriate.
+APPROVE only if: clear directional edge + R:R >= 1.67 + regime-appropriate.
 
 Return ONLY this JSON array:
 [{{
   "sym": "TICKER",
+  "direction": "LONG" or "SHORT",
   "decision": "APPROVE" or "REJECT",
   "conviction": 0.0-1.0,
   "entry_price": 0.00,
@@ -648,17 +674,22 @@ Return ONLY this JSON array:
             md = candidates_md.get(sym, {})
             bay = next((c.get("bayesian_score", 0.5) for c in candidates_with_data if c["ticker"] == sym), 0.5)
             decision_id = str(uuid.uuid4())
+            direction = d.get("direction", "LONG")
+            side = "sell" if direction == "SHORT" else "buy"
+            signal = "BEARISH" if direction == "SHORT" else "BULLISH"
             results.append({
                 "decision_id": decision_id,
                 "ticker": sym,
                 "decision": d.get("decision", "REJECT"),
+                "direction": direction,
+                "side": side,
                 "plan": {
                     "entry_price": d.get("entry_price", md.get("price", 0)),
                     "stop_loss": d.get("stop_loss", 0),
                     "take_profit": d.get("take_profit", 0),
                 },
                 "verdict": {
-                    "verdict": "BULLISH" if d.get("decision") == "APPROVE" else "NEUTRAL",
+                    "verdict": signal if d.get("decision") == "APPROVE" else "NEUTRAL",
                     "conviction_score": d.get("conviction", 0.5),
                     "reasoning": d.get("reasoning", ""),
                     "risk_level": d.get("risk_level", "MEDIUM"),
@@ -667,7 +698,7 @@ Return ONLY this JSON array:
                 "bayesian_score": bay,
                 "regime": regime,
                 "agents": [
-                    {"agent": "Batch Screener", "result": {"signal": "BULLISH", "confidence": d.get("conviction", 0.5)}},
+                    {"agent": "Batch Screener", "result": {"signal": signal, "confidence": d.get("conviction", 0.5)}},
                     {"agent": "Batch Analyst", "result": {"bull_case": d.get("bull_case", ""), "bear_case": d.get("bear_case", "")}},
                     {"agent": "Batch PM", "result": {"decision": d.get("decision"), "reasoning": d.get("reasoning", "")}},
                 ],

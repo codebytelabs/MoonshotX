@@ -1,0 +1,12 @@
+{"ts": 1779723574.542325, "event": "run_start", "prompt": "Hello", "tool_names": null}
+{"ts": 1779723574.5424309, "event": "llm_response", "iteration": 0, "text_len": 18, "tool_calls": 0, "cost_usd": 0.0, "latency_ms": 1}
+{"ts": 1779723574.542464, "event": "run_end", "iterations": 1, "cost_usd": 0.0, "latency_ms": 0}
+{"ts": 1779723822.29893, "event": "run_start", "prompt": "Hello", "tool_names": null}
+{"ts": 1779723822.299674, "event": "llm_response", "iteration": 0, "text_len": 18, "tool_calls": 0, "cost_usd": 0.0, "latency_ms": 1}
+{"ts": 1779723822.29971, "event": "run_end", "iterations": 1, "cost_usd": 0.0, "latency_ms": 0}
+{"ts": 1779723841.841919, "event": "run_start", "prompt": "Hello", "tool_names": null}
+{"ts": 1779723841.842103, "event": "llm_response", "iteration": 0, "text_len": 18, "tool_calls": 0, "cost_usd": 0.0, "latency_ms": 1}
+{"ts": 1779723841.842133, "event": "run_end", "iterations": 1, "cost_usd": 0.0, "latency_ms": 0}
+{"ts": 1779723896.1404989, "event": "run_start", "prompt": "Hello", "tool_names": null}
+{"ts": 1779723896.140692, "event": "llm_response", "iteration": 0, "text_len": 18, "tool_calls": 0, "cost_usd": 0.0, "latency_ms": 1}
+{"ts": 1779723896.140722, "event": "run_end", "iterations": 1, "cost_usd": 0.0, "latency_ms": 0}

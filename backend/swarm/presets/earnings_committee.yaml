@@ -1,0 +1,40 @@
+name: "earnings_committee"
+title: "Earnings Committee"
+description: "Evaluates earnings prints, drift, IV, and KPIs."
+agents:
+  - id: "pre_print_drift_analyst"
+    role: "Drift Analyst"
+    system_prompt: "Analyze pre-print drift and historical earnings price action."
+    skills: ["pre-print-drift", "anti-hallucination"]
+  - id: "kpi_threshold_analyst"
+    role: "KPI Analyst"
+    system_prompt: "Analyze key performance indicators and thresholds."
+    skills: ["kpi-thresholds", "anti-hallucination"]
+  - id: "options_iv_analyst"
+    role: "Options IV Analyst"
+    system_prompt: "Analyze options implied volatility and expected moves."
+    skills: ["options-implied-move", "anti-hallucination"]
+  - id: "risk_officer"
+    role: "Risk Officer"
+    system_prompt: "Synthesize the earnings analysis. MUST include scenarios (Bull/Base/Bear ladder) in output JSON."
+    skills: ["multi-factor-us", "earnings-window", "anti-hallucination"]
+tasks:
+  - id: "drift_task"
+    agent_id: "pre_print_drift_analyst"
+    prompt_template: "Analyze drift for {ticker} into earnings."
+  - id: "kpi_task"
+    agent_id: "kpi_threshold_analyst"
+    prompt_template: "Analyze KPI thresholds for {ticker}."
+  - id: "iv_task"
+    agent_id: "options_iv_analyst"
+    prompt_template: "Analyze options IV and expected move for {ticker}."
+  - id: "synth_task"
+    agent_id: "risk_officer"
+    depends_on: ["drift_task", "kpi_task", "iv_task"]
+    input_from:
+      drift_analysis: "drift_task"
+      kpi_analysis: "kpi_task"
+      iv_analysis: "iv_task"
+    prompt_template: "Synthesize earnings analysis for {ticker}. Output JSON with verdict and scenarios. Drift:\n{drift_analysis}\n\nKPIs:\n{kpi_analysis}\n\nIV:\n{iv_analysis}"
+outputs:
+  advice_schema_version: 2

@@ -195,12 +195,13 @@ Analyze everything above and respond ONLY with this JSON (no other text):
 
 async def run_morning_brief(
     alpaca,
-    pipeline,
+    swarm_engine,
+    preset_loader,
     regime_data: dict,
     watchlist: list[str],
 ) -> dict:
     """
-    Run full morning brief: gather overnight data → one LLM call → structured intel.
+    Run full morning brief: gather overnight data → parallel Swarm tasks → structured intel.
     Returns the brief dict (also logged). Falls back to empty dict on any failure.
     """
     logger.info("[MORNING BRIEF] Gathering overnight intel...")
@@ -223,22 +224,55 @@ async def run_morning_brief(
     logger.info(f"[MORNING BRIEF] Headlines: {len(intel.get('headlines', []))} | "
                 f"Pre-market movers: {len(intel.get('pre_market_movers', []))}")
 
-    # One DEEP LLM call for macro analysis
-    sys_p = (
-        "You are MoonshotX pre-market intelligence analyst. "
-        "Analyze global overnight data and produce a trading brief for the upcoming US session. "
-        "Return ONLY valid JSON, no markdown, no code blocks."
-    )
-    user_p = _build_brief_prompt(intel, regime_data, watchlist)
+    # Prepare inputs for SwarmEngine
+    def fmt_table(data: dict) -> str:
+        lines = []
+        for name, vals in data.items():
+            chg = vals.get("chg_pct", 0)
+            arrow = "▲" if chg > 0 else ("▼" if chg < 0 else "─")
+            lines.append(f"  {arrow} {name}: {vals.get('price')!s:>10}  ({chg:+.2f}%)")
+        return "\n".join(lines) if lines else "  N/A"
+
+    macro_data = fmt_table({**intel.get("macro_indicators", {}), **intel.get("intl_indices", {})})
+    futures_data = fmt_table(intel.get("us_futures", {}))
+    movers = intel.get("pre_market_movers", [])[:10]
+    movers_data = ", ".join(movers) if movers else "N/A"
+    headlines = intel.get("headlines", [])
+    headlines_data = "\n".join(f"  • {h}" for h in headlines[:12]) if headlines else "None"
+    watchlist_data = ", ".join(watchlist[:30]) if watchlist else "None"
+    current_reg = regime_data.get("regime", "neutral")
+    vix = regime_data.get("vix", "N/A")
+    fg = regime_data.get("fear_greed_index", "N/A")
+
+    inputs = {
+        "macro_data": macro_data,
+        "futures_data": futures_data,
+        "movers_data": movers_data,
+        "headlines_data": headlines_data,
+        "watchlist_data": watchlist_data,
+        "regime": f"Regime: {current_reg} | VIX: {vix} | Fear&Greed: {fg}",
+    }
+
+    preset = preset_loader._presets.get("morning_brief_synth")
+    if not preset:
+        logger.error("[MORNING BRIEF] 'morning_brief_synth' preset not found!")
+        return {"raw_intel": intel}
 
     try:
-        brief = await pipeline._call_llm(sys_p, user_p, model=pipeline.DEEP_MODEL, timeout=90)
+        raw_brief_text = await swarm_engine.run(preset=preset, inputs=inputs)
+        import json
+        import re
+        m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw_brief_text, re.DOTALL)
+        if m:
+            brief = json.loads(m.group(1))
+        else:
+            brief = json.loads(raw_brief_text)
     except Exception as e:
-        logger.error(f"[MORNING BRIEF] LLM call failed: {e}")
+        logger.error(f"[MORNING BRIEF] Swarm engine or JSON parse failed: {e}")
         return {"raw_intel": intel}
 
     if not brief:
-        logger.warning("[MORNING BRIEF] LLM returned empty response")
+        logger.warning("[MORNING BRIEF] Swarm returned empty response")
         return {"raw_intel": intel}
 
     brief["raw_intel"]  = intel

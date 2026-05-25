@@ -163,19 +163,29 @@ class AlpacaClient:
             logger.error(f"submit_stop_order {symbol} error: {e}")
             return {}
 
-    async def partial_close(self, symbol: str, qty: int) -> dict:
+    async def partial_close(self, symbol: str, qty: int, side: str = "sell") -> dict:
+        """Partially close a position. Use side='buy' for short positions (buy-to-cover)."""
         data = {
             "symbol": symbol,
             "qty": str(qty),
-            "side": "sell",
+            "side": side,
             "type": "market",
             "time_in_force": "day",
         }
         try:
             return await asyncio.to_thread(self._post, "/v2/orders", data)
         except Exception as e:
-            logger.error(f"partial_close {symbol} x{qty} error: {e}")
+            logger.error(f"partial_close {symbol} x{qty} side={side} error: {e}")
             return {}
+
+    async def is_asset_shortable(self, symbol: str) -> bool:
+        """Return True if Alpaca reports the stock as shortable AND easy_to_borrow."""
+        try:
+            asset = await asyncio.to_thread(self._get, f"/v2/assets/{symbol}")
+            return bool(asset.get("shortable", False) and asset.get("easy_to_borrow", False))
+        except Exception as e:
+            logger.warning(f"is_asset_shortable {symbol} error: {e}")
+            return False
 
     # ── Data API screener (data.alpaca.markets) ──────────────────────────
 

@@ -77,7 +77,7 @@ _DISCOVERY_CACHE: Dict = {}
 _DISCOVERY_TTL = 900             # universe discovery refresh: 15 min
 
 
-def _fetch_stock_data(ticker: str) -> dict:
+def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
     try:
         t = yf.Ticker(ticker)
         hist = t.history(period="1mo", interval="1d")
@@ -132,9 +132,16 @@ def _fetch_stock_data(ticker: str) -> dict:
         if price <= 0 or price < _MIN_PRICE:
             return {"ticker": ticker, "error": f"price ${price:.2f} below minimum ${_MIN_PRICE}"}
 
+        # min dollar volume override per regime
+        min_vol = _MIN_AVG_DOLLAR_VOL
+        if regime in ("fear", "extreme_fear", "bear_mode"):
+            min_vol = 20_000_000
+        elif regime == "bull":
+            min_vol = 5_000_000
+            
         avg_dollar_vol = avg_vol * price
-        if avg_dollar_vol < _MIN_AVG_DOLLAR_VOL:
-            return {"ticker": ticker, "error": f"avg dollar vol ${avg_dollar_vol/1e6:.1f}M below ${_MIN_AVG_DOLLAR_VOL/1e6:.0f}M min"}
+        if avg_dollar_vol < min_vol:
+            return {"ticker": ticker, "error": f"avg dollar vol ${avg_dollar_vol/1e6:.1f}M below ${min_vol/1e6:.0f}M min for regime {regime}"}
 
         if abs(mom_5d) > _MAX_MOM_5D:
             return {"ticker": ticker, "error": f"5d momentum {mom_5d*100:.0f}% exceeds ±{_MAX_MOM_5D*100:.0f}% cap"}
@@ -151,6 +158,11 @@ def _fetch_stock_data(ticker: str) -> dict:
         composite = round(
             0.25 * mom_score + 0.25 * vol_score + 0.20 * gap_contrib + 0.30 * rsi_score, 3
         )
+        
+        # prefer ETFs in defensive strategies
+        if regime in ("fear", "extreme_fear", "bear_mode") and ticker in ("XLP", "XLV", "GLD", "TLT"):
+            bayesian_score += 0.2
+            composite += 0.2
 
         return {
             "ticker": ticker,
@@ -242,7 +254,7 @@ class UniverseScanner:
         """Quick parallel scan of broad watchlist — return tickers with volume spike or uptrend."""
         try:
             results = await asyncio.gather(
-                *[asyncio.to_thread(_fetch_stock_data, t) for t in BROAD_WATCHLIST],
+                *[asyncio.to_thread(_fetch_stock_data, t, "neutral") for t in BROAD_WATCHLIST],
                 return_exceptions=True,
             )
             hot = []
@@ -260,10 +272,10 @@ class UniverseScanner:
             logger.warning(f"Watchlist quick-scan failed: {e}")
             return []
 
-    async def get_ranked(self, n: int = 50) -> List[dict]:
+    async def get_ranked(self, n: int = 50, regime: str = "neutral") -> List[dict]:
         """Discover universe, fetch data, rank by composite score."""
         now = datetime.now(timezone.utc)
-        cache_key = "full_scan"
+        cache_key = f"full_scan_{regime}"
         cached = _SCORE_CACHE.get(cache_key)
         if cached and (now - cached["updated_at"]).total_seconds() < _SCORE_CACHE_TTL:
             return cached["data"][:n]
@@ -272,7 +284,7 @@ class UniverseScanner:
         logger.info(f"Scanning {len(universe)} stocks...")
 
         results = await asyncio.gather(
-            *[asyncio.to_thread(_fetch_stock_data, t) for t in universe],
+            *[asyncio.to_thread(_fetch_stock_data, t, regime) for t in universe],
             return_exceptions=True,
         )
         valid = [r for r in results if isinstance(r, dict) and r.get("error") is None]
@@ -280,9 +292,9 @@ class UniverseScanner:
         _SCORE_CACHE[cache_key] = {"data": ranked, "updated_at": now}
         return ranked[:n]
 
-    async def get_top_candidates(self, n: int = 10, min_bayesian: float = 0.45) -> List[str]:
+    async def get_top_candidates(self, n: int = 10, min_bayesian: float = 0.45, regime: str = "neutral") -> List[str]:
         """Return top n tickers that pass the Bayesian pre-gate."""
-        ranked = await self.get_ranked(max(n * 2, 50))
+        ranked = await self.get_ranked(max(n * 2, 50), regime=regime)
         viable = [r["ticker"] for r in ranked if r["bayesian_score"] >= min_bayesian]
         return viable[:n]
 

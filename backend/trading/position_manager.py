@@ -128,18 +128,24 @@ class PositionManager:
 
             current_price = float(pos.get("current_price", 0))
             entry_price = float(pos.get("avg_entry_price", 0))
-            qty = int(pos.get("qty", 0))
+            qty = abs(int(float(pos.get("qty", 0))))  # Alpaca may return negative qty for shorts
             unrealized_pnl = float(pos.get("unrealized_pl", 0))
+            is_short = pos.get("side", "long") == "short"
 
             if current_price <= 0 or entry_price <= 0 or qty <= 0:
                 continue
 
-            pnl_pct = (current_price - entry_price) / entry_price
+            # Correct P&L direction for shorts: profit when price falls
+            if is_short:
+                pnl_pct = (entry_price - current_price) / entry_price
+            else:
+                pnl_pct = (current_price - entry_price) / entry_price
 
             # Initialize tracking if new position
             if symbol not in self._tracking:
                 self._tracking[symbol] = {
-                    "high_watermark": current_price,
+                    "high_watermark": current_price,  # for longs: highest price seen
+                    "low_watermark": current_price,   # for shorts: lowest price seen
                     "entry_price": entry_price,
                     "entry_time": datetime.now(timezone.utc),
                     "partials_taken": [],
@@ -147,64 +153,74 @@ class PositionManager:
                     "trailing_active": False,
                     "stop_order_id": None,
                     "breakeven_set": False,
+                    "is_short": is_short,
                 }
 
             track = self._tracking[symbol]
+            track["is_short"] = is_short  # keep in sync with live Alpaca position
 
-            # Update high watermark
+            # Update watermarks
             if current_price > track["high_watermark"]:
                 track["high_watermark"] = current_price
+            if current_price < track["low_watermark"]:
+                track["low_watermark"] = current_price
 
             hold_min = (datetime.now(timezone.utc) - track["entry_time"]).total_seconds() / 60
             hwm = track["high_watermark"]
-            hwm_drop_pct = (hwm - current_price) / hwm if hwm > 0 else 0
+            lwm = track["low_watermark"]
+            # Momentum-fade metric: for longs = drop from hwm; for shorts = rise from lwm
+            if is_short:
+                watermark_reversion_pct = (current_price - lwm) / lwm if lwm > 0 else 0
+            else:
+                watermark_reversion_pct = (hwm - current_price) / hwm if hwm > 0 else 0
             regime_max_loss = MAX_LOSS_BY_REGIME.get(regime, MAX_LOSS_PCT)
             regime_stale_hrs = STALE_HOURS_BY_REGIME.get(regime, STALE_HOURS)
 
-            # ── 0. Hard stop (regime-adaptive max loss) ──────────────────
+            # ── 0. Hard stop (regime-adaptive max loss) ──────────────
             if pnl_pct <= -regime_max_loss:
-                logger.warning(f"[PM] {symbol}: MAX LOSS hit ({pnl_pct*100:.1f}% <= -{regime_max_loss*100:.1f}% for {regime}) — closing")
+                logger.warning(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: MAX LOSS hit ({pnl_pct*100:.1f}% <= -{regime_max_loss*100:.1f}% for {regime}) — closing")
                 await self._close_full_position(symbol, qty, f"max_loss:{pnl_pct*100:.1f}%")
                 actions_taken.append({"symbol": symbol, "action": "max_loss", "pnl_pct": round(pnl_pct * 100, 2)})
                 continue
 
-            # ── 0b. Quick reversal exit (thesis-is-wrong) ────────────────
+            # ── 0b. Quick reversal exit (thesis-is-wrong) ─────────────
             if hold_min <= QUICK_REVERSAL_WINDOW_MIN and pnl_pct <= -QUICK_REVERSAL_PCT:
-                logger.warning(f"[PM] {symbol}: QUICK REVERSAL ({pnl_pct*100:.1f}% in {hold_min:.0f}min) — thesis wrong, closing")
+                logger.warning(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: QUICK REVERSAL ({pnl_pct*100:.1f}% in {hold_min:.0f}min) — thesis wrong, closing")
                 await self._close_full_position(symbol, qty, f"quick_reversal:{pnl_pct*100:.1f}%@{hold_min:.0f}min")
                 actions_taken.append({"symbol": symbol, "action": "quick_reversal", "pnl_pct": round(pnl_pct * 100, 2), "hold_min": round(hold_min)})
                 continue
 
-            # ── 0c. Momentum fade exit ───────────────────────────────────
+            # ── 0c. Momentum fade exit ─────────────────────────────
             if (hold_min >= MOMENTUM_FADE_MIN_HOLD_MIN
                     and pnl_pct <= -MOMENTUM_FADE_LOSS_PCT
-                    and hwm_drop_pct >= MOMENTUM_FADE_HWM_DROP_PCT):
-                logger.warning(f"[PM] {symbol}: MOMENTUM FADE ({pnl_pct*100:.1f}%, hwm_drop={hwm_drop_pct*100:.1f}%, held {hold_min:.0f}min) — closing")
+                    and watermark_reversion_pct >= MOMENTUM_FADE_HWM_DROP_PCT):
+                logger.warning(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: MOMENTUM FADE ({pnl_pct*100:.1f}%, wm_reversion={watermark_reversion_pct*100:.1f}%, held {hold_min:.0f}min) — closing")
                 await self._close_full_position(symbol, qty, f"momentum_fade:{pnl_pct*100:.1f}%")
-                actions_taken.append({"symbol": symbol, "action": "momentum_fade", "pnl_pct": round(pnl_pct * 100, 2), "hwm_drop": round(hwm_drop_pct * 100, 2)})
+                actions_taken.append({"symbol": symbol, "action": "momentum_fade", "pnl_pct": round(pnl_pct * 100, 2), "wm_reversion": round(watermark_reversion_pct * 100, 2)})
                 continue
 
-            # ── 1. Regime downgrade check ─────────────────────────────────
-            action = self._check_regime_exit(symbol, regime, track, pnl_pct)
-            if action:
-                logger.info(f"[PM] {symbol}: regime exit — {action}")
-                await self._close_full_position(symbol, qty, f"regime_exit:{action}")
-                actions_taken.append({"symbol": symbol, "action": "regime_exit", "detail": action})
-                continue
+            # ── 1. Regime downgrade check ─────────────────────────────
+            if not is_short:  # regime exit only for longs (shorts benefit from bear regimes)
+                action = self._check_regime_exit(symbol, regime, track, pnl_pct)
+                if action:
+                    logger.info(f"[PM] {symbol}: regime exit — {action}")
+                    await self._close_full_position(symbol, qty, f"regime_exit:{action}")
+                    actions_taken.append({"symbol": symbol, "action": "regime_exit", "detail": action})
+                    continue
 
-            # ── 2. Trailing stop logic ────────────────────────────────────
-            trail_action = await self._manage_trailing_stop(symbol, current_price, entry_price, qty, track, pnl_pct)
+            # ── 2. Trailing stop logic ────────────────────────────────
+            trail_action = await self._manage_trailing_stop(symbol, current_price, entry_price, qty, track, pnl_pct, is_short)
             if trail_action:
                 actions_taken.append(trail_action)
 
-            # ── 3. Breakeven stop ─────────────────────────────────────────
+            # ── 3. Breakeven stop ─────────────────────────────────────
             if not track["breakeven_set"] and pnl_pct >= BREAKEVEN_ACTIVATE_PCT:
-                be_action = await self._set_breakeven_stop(symbol, entry_price, qty, track)
+                be_action = await self._set_breakeven_stop(symbol, entry_price, qty, track, is_short)
                 if be_action:
                     actions_taken.append(be_action)
 
-            # ── 4. Partial profit taking ──────────────────────────────────
-            partial_action = await self._check_partial_profit(symbol, current_price, entry_price, qty, track, pnl_pct)
+            # ── 4. Partial profit taking ──────────────────────────────
+            partial_action = await self._check_partial_profit(symbol, current_price, entry_price, qty, track, pnl_pct, is_short)
             if partial_action:
                 actions_taken.append(partial_action)
 
@@ -237,59 +253,72 @@ class PositionManager:
             return f"{track['entry_regime']}->{current_regime} (jump={jump})"
         return None
 
-    async def _manage_trailing_stop(self, symbol: str, current_price: float, entry_price: float, qty: int, track: dict, pnl_pct: float) -> Optional[dict]:
-        """Activate or update trailing stop."""
+    async def _manage_trailing_stop(self, symbol: str, current_price: float, entry_price: float, qty: int, track: dict, pnl_pct: float, is_short: bool = False) -> Optional[dict]:
+        """Activate or update trailing stop. For shorts: trail above low watermark (buy-to-cover stop)."""
         if pnl_pct < TRAIL_ACTIVATE_PCT:
             return None
 
-        hwm = track["high_watermark"]
-        trail_stop = round(hwm * (1 - TRAIL_DISTANCE_PCT), 2)
-
-        # Don't trail below entry (breakeven handles that)
-        trail_stop = max(trail_stop, round(entry_price * (1 + BREAKEVEN_BUFFER_PCT), 2))
+        if is_short:
+            lwm = track["low_watermark"]
+            # Buy-cover stop ABOVE low watermark
+            trail_stop = round(lwm * (1 + TRAIL_DISTANCE_PCT), 2)
+            # Don't trail above entry (breakeven handles that)
+            trail_stop = min(trail_stop, round(entry_price * (1 - BREAKEVEN_BUFFER_PCT), 2))
+            stop_side = "buy"
+            wm_label = f"lwm=${lwm:.2f}"
+        else:
+            hwm = track["high_watermark"]
+            trail_stop = round(hwm * (1 - TRAIL_DISTANCE_PCT), 2)
+            # Don't trail below entry (breakeven handles that)
+            trail_stop = max(trail_stop, round(entry_price * (1 + BREAKEVEN_BUFFER_PCT), 2))
+            stop_side = "sell"
+            wm_label = f"hwm=${hwm:.2f}"
 
         if not track["trailing_active"]:
-            # First activation — cancel any existing bracket stop, set our trailing stop
             track["trailing_active"] = True
             await self._cancel_existing_stops(symbol)
-            order = await self.alpaca.submit_stop_order(symbol, qty, trail_stop)
+            order = await self.alpaca.submit_stop_order(symbol, qty, trail_stop, side=stop_side)
             if order.get("id"):
                 track["stop_order_id"] = order["id"]
-                logger.info(f"[PM] {symbol}: trailing stop activated @ ${trail_stop:.2f} (hwm=${hwm:.2f}, entry=${entry_price:.2f})")
-                return {"symbol": symbol, "action": "trail_activated", "stop": trail_stop, "hwm": hwm}
+                logger.info(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: trailing stop activated @ ${trail_stop:.2f} ({wm_label}, entry=${entry_price:.2f})")
+                return {"symbol": symbol, "action": "trail_activated", "stop": trail_stop}
         else:
-            # Update trailing stop if hwm increased (stop should move up)
             existing_stop_id = track.get("stop_order_id")
             if existing_stop_id:
-                # Check if we need to move the stop higher
-                # Cancel old, submit new at higher level
                 await self.alpaca.cancel_order(existing_stop_id)
-                order = await self.alpaca.submit_stop_order(symbol, qty, trail_stop)
+                order = await self.alpaca.submit_stop_order(symbol, qty, trail_stop, side=stop_side)
                 if order.get("id"):
                     track["stop_order_id"] = order["id"]
-                    logger.info(f"[PM] {symbol}: trailing stop updated @ ${trail_stop:.2f} (hwm=${hwm:.2f})")
-                    return {"symbol": symbol, "action": "trail_updated", "stop": trail_stop, "hwm": hwm}
+                    logger.info(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: trailing stop updated @ ${trail_stop:.2f} ({wm_label})")
+                    return {"symbol": symbol, "action": "trail_updated", "stop": trail_stop}
         return None
 
-    async def _set_breakeven_stop(self, symbol: str, entry_price: float, qty: int, track: dict) -> Optional[dict]:
+    async def _set_breakeven_stop(self, symbol: str, entry_price: float, qty: int, track: dict, is_short: bool = False) -> Optional[dict]:
         """Move stop to breakeven + buffer once position is up enough."""
         if track["trailing_active"]:
-            # Trailing already handles this
             track["breakeven_set"] = True
             return None
 
-        be_price = round(entry_price * (1 + BREAKEVEN_BUFFER_PCT), 2)
+        if is_short:
+            # Short breakeven: buy-cover stop just ABOVE entry (if price reverses back above entry, cover near flat)
+            be_price = round(entry_price * (1 + BREAKEVEN_BUFFER_PCT), 2)
+            stop_side = "buy"
+        else:
+            # Long breakeven: sell stop just ABOVE entry (lock in tiny profit)
+            be_price = round(entry_price * (1 + BREAKEVEN_BUFFER_PCT), 2)
+            stop_side = "sell"
+
         await self._cancel_existing_stops(symbol)
-        order = await self.alpaca.submit_stop_order(symbol, qty, be_price)
+        order = await self.alpaca.submit_stop_order(symbol, qty, be_price, side=stop_side)
         if order.get("id"):
             track["breakeven_set"] = True
             track["stop_order_id"] = order["id"]
-            logger.info(f"[PM] {symbol}: breakeven stop set @ ${be_price:.2f} (entry=${entry_price:.2f})")
+            logger.info(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: breakeven stop set @ ${be_price:.2f} (entry=${entry_price:.2f})")
             return {"symbol": symbol, "action": "breakeven_stop", "stop": be_price}
         return None
 
-    async def _check_partial_profit(self, symbol: str, current_price: float, entry_price: float, qty: int, track: dict, pnl_pct: float) -> Optional[dict]:
-        """Sell partial position at profit thresholds. Only one threshold processed per cycle."""
+    async def _check_partial_profit(self, symbol: str, current_price: float, entry_price: float, qty: int, track: dict, pnl_pct: float, is_short: bool = False) -> Optional[dict]:
+        """Take partial profit at thresholds. For shorts: buy-to-cover partial."""
         taken = track["partials_taken"]
 
         for threshold in PARTIAL_THRESHOLDS:
@@ -301,41 +330,52 @@ class PositionManager:
             if pnl_pct < level:
                 break  # thresholds are ordered — no point checking higher ones
 
-            sell_qty = max(1, int(qty * frac))
-            if sell_qty >= qty:
-                sell_qty = qty - 1
-            if sell_qty <= 0:
+            cover_qty = max(1, int(qty * frac))
+            if cover_qty >= qty:
+                cover_qty = qty - 1
+            if cover_qty <= 0:
                 taken.append(level)
                 continue
 
-            # Cancel any active stop before partial sell to avoid Alpaca conflicts
+            # Cancel any active stop before partial close to avoid Alpaca conflicts
             existing_stop_id = track.get("stop_order_id")
             if existing_stop_id:
                 await self.alpaca.cancel_order(existing_stop_id)
                 track["stop_order_id"] = None
 
-            order = await self.alpaca.partial_close(symbol, sell_qty)
+            # For shorts: buy-to-cover. For longs: sell.
+            close_side = "buy" if is_short else "sell"
+            order = await self.alpaca.partial_close(symbol, cover_qty, side=close_side)
             taken.append(level)  # mark taken regardless — avoid retry spam on 403
             if order.get("id"):
-                profit = round((current_price - entry_price) * sell_qty, 2)
-                logger.info(f"[PM] {symbol}: partial profit @ +{level*100:.0f}% — sold {sell_qty} shares (${profit:+.2f})")
+                if is_short:
+                    profit = round((entry_price - current_price) * cover_qty, 2)
+                else:
+                    profit = round((current_price - entry_price) * cover_qty, 2)
+                action_label = "partial_cover" if is_short else "partial_profit"
+                logger.info(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: {action_label} @ +{level*100:.0f}% — {'covered' if is_short else 'sold'} {cover_qty} shares (${profit:+.2f})")
                 # Re-submit stop for remaining shares
-                remaining = qty - sell_qty
+                remaining = qty - cover_qty
                 if remaining > 0 and track.get("trailing_active"):
-                    hwm = track["high_watermark"]
-                    new_stop = round(hwm * (1 - TRAIL_DISTANCE_PCT), 2)
-                    new_stop = max(new_stop, round(entry_price * (1 + BREAKEVEN_BUFFER_PCT), 2))
-                    new_order = await self.alpaca.submit_stop_order(symbol, remaining, new_stop)
+                    if is_short:
+                        lwm = track["low_watermark"]
+                        new_stop = round(lwm * (1 + TRAIL_DISTANCE_PCT), 2)
+                        new_stop = min(new_stop, round(entry_price * (1 - BREAKEVEN_BUFFER_PCT), 2))
+                        new_order = await self.alpaca.submit_stop_order(symbol, remaining, new_stop, side="buy")
+                    else:
+                        hwm = track["high_watermark"]
+                        new_stop = round(hwm * (1 - TRAIL_DISTANCE_PCT), 2)
+                        new_stop = max(new_stop, round(entry_price * (1 + BREAKEVEN_BUFFER_PCT), 2))
+                        new_order = await self.alpaca.submit_stop_order(symbol, remaining, new_stop)
                     if new_order.get("id"):
                         track["stop_order_id"] = new_order["id"]
                 return {
                     "symbol": symbol,
-                    "action": "partial_profit",
+                    "action": action_label,
                     "threshold": f"+{level*100:.0f}%",
-                    "sold_qty": sell_qty,
+                    "covered_qty": cover_qty,
                     "profit": profit,
                 }
-            # Only one threshold attempt per cycle even on failure
             return None
         return None
 
