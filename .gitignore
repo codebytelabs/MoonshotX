@@ -85,3 +85,12 @@ android-sdk/frontend/node_modules/.cache/default-development/4.pack
 *.env
 *.env.*
 frontend/node_modules/.cache/default-development/4.pack
+
+data/agent_runs/*
+!data/agent_runs/.gitkeep
+data/memory/*
+!data/memory/.gitkeep
+data/sessions.db
+data/sessions.db-journal
+data/sessions.db-shm
+data/sessions.db-wal

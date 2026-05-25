@@ -69,28 +69,20 @@ See **[PERFORMANCE_LOG.md](PERFORMANCE_LOG.md)** for the full history.
 ┌─────────────────────────────────────────────────────────────────┐
 │                        TRADING LOOP (60s)                       │
 │                                                                 │
-│  ┌──────────────┐    ┌──────────────┐    ┌───────────────────┐  │
-│  │ Regime Mgr   │    │ Morning Brief│    │  Position Manager │  │
-│  │ VIX + F&G    │    │ (T-25 min)   │    │  Trailing stops   │  │
-│  │ → bull/fear/ │    │ Futures+News │    │  Partial profits  │  │
-│  │   choppy     │    │ LLM Macro    │    │  Loss exits       │  │
-│  └──────┬───────┘    └──────┬───────┘    └───────────────────┘  │
-│         │                  │                                     │
-│         ▼                  ▼                                     │
 │  ┌─────────────────────────────────────────────────────────┐    │
-│  │                  ENTRY PIPELINE (5 min)                 │    │
+│  │                     SWARM ENGINE                        │    │
+│  │  Multi-Agent Orchestration (OpenRouter/DeepSeek)        │    │
 │  │                                                         │    │
-│  │  Scanner → Correlation → Earnings → Momentum Gate       │    │
-│  │      ↓                                                  │    │
-│  │  Phase A: QUICK LLM — screen all candidates (1 call)    │    │
-│  │  Phase B: DEEP LLM  — full trade plans (1 call)         │    │
-│  │      ↓                                                  │    │
-│  │  APPROVE → Cooldown check → Execute market order        │    │
-│  └─────────────────────────────────────────────────────────┘    │
-│                                                                 │
-│  ┌─────────────────────────────────────────────────────────┐    │
-│  │              EOD (15:45 EST)                             │    │
-│  │  Force-close all → Cancel orders → Log daily comparison  │    │
+│  │  • Quant Agent   → Evaluates momentum, RSI, patterns    │    │
+│  │  • Risk Agent    → Regime checks, sizing, ETB checks    │    │
+│  │  • Macro Agent   → Morning Briefs, VIX/F&G regimes      │    │
+│  │  • Execution Agent → Trade planning, L/S order routing  │    │
+│  │  • Chiron (Meta)   → Evaluates and adjusts parameters   │    │
+│  └────────────────────────────┬────────────────────────────┘    │
+│                               │                                 │
+│  ┌────────────────────────────▼────────────────────────────┐    │
+│  │                 POSITION MANAGEMENT                     │    │
+│  │  Regime-aware stops, partials, both Long & Short        │    │
 │  └─────────────────────────────────────────────────────────┘    │
 └─────────────────────────────────────────────────────────────────┘
 
@@ -444,6 +436,10 @@ See **[CHANGELOG.md](CHANGELOG.md)** for a full history of changes, features, an
 - [x] Morning intelligence brief (pre-market macro analysis)
 - [x] Regime-adaptive position management
 - [x] Daily performance tracking vs indices
+- [x] **Hybrid regime detection** — sentiment (VIX/F&G) + technical (200-SMA/ATR) ensemble
+- [x] **Self-improvement agent** — automated daily/weekly performance review with mistake classification
+- [x] **Swing book** — optional overnight macro ETF rotation (SPY/QQQ/GLD/TLT/UUP)
+- [x] **Claude Code integration** — 6 role-based commands (`/trade`, `/regime`, `/risk`, `/market-brief`, `/review-trades`, `/quant`)
 - [ ] Live trading deployment with position limits
 - [ ] Slack/Telegram alerts for entries, exits, morning brief
 - [ ] Options flow data integration (unusual whales)
@@ -451,6 +447,30 @@ See **[CHANGELOG.md](CHANGELOG.md)** for a full history of changes, features, an
 - [ ] Backtesting engine against historical data
 - [ ] Mobile-responsive frontend
 - [ ] Docker / docker-compose deployment
+
+---
+
+## Integration: Claude Code Trading Stack
+
+MoonshotX integrates with the Claude Code trading stack to gain three new capabilities:
+
+### Hybrid Regime Detection (`/api/hybrid-regime`)
+Combines MoonshotX's sentiment-based regime (VIX + Fear & Greed + breadth) with a technical overlay (SPY vs 200-SMA, ATR percentile). The ensemble reduces false signals by requiring agreement from both approaches.
+
+### Self-Improvement Agent (`/api/self-improvement/*`)
+Automated performance review that runs after every EOD close:
+- **Trade attribution**: P&L by regime, sector, time-of-day
+- **Mistake classification**: signal error, quick reversals, regime misread, stop-outs
+- **Strategy decay detection**: rolling Sharpe ratio monitoring
+- **Improvement proposals**: data-driven threshold adjustment suggestions
+
+### Swing Book (`/api/swing-book`)
+Optional overnight macro ETF rotation (disabled by default, enable via `ENABLE_SWING_BOOK=true`):
+- Regime-based allocation: bull → equities-heavy, fear → gold/bonds, bear → cash
+- Separate 20% risk budget from intraday book
+- Auto-rebalance on regime change or monthly timer
+
+See **[INTEGRATION_PROPOSAL.md](INTEGRATION_PROPOSAL.md)** for full architecture comparison and rollout plan.
 
 ---
 
