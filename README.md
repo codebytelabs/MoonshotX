@@ -489,3 +489,42 @@ MIT License — see [LICENSE](LICENSE) for details.
 <div align="center">
 Built with care by <a href="https://github.com/codebytelabs">codebytelabs</a>
 </div>
+
+## Deployment on VM3
+
+Deployment is fully automated using the `scripts/vm3.sh` remote control script.
+
+### Prerequisites
+1. Ensure your SSH key is located at `~/codebyte7awsRSApem.pem`.
+2. Connect to the VPN if necessary.
+
+### Usage
+From the project root on your local machine, run:
+```bash
+# Check the status of the remote services
+./scripts/vm3.sh status
+
+# Deploy the latest code (syncs files, installs python deps, builds React, and restarts systemd)
+./scripts/vm3.sh deploy
+
+# Stop, start, or restart services
+./scripts/vm3.sh stop
+./scripts/vm3.sh start
+./scripts/vm3.sh restart
+
+# Check the health of the live API endpoints
+./scripts/vm3.sh health
+
+# Tail the live backend logs
+./scripts/vm3.sh logs
+```
+
+### Initial Server Setup
+If deploying to a fresh server, you can initialize the directories, Nginx, and systemd by running:
+```bash
+./scripts/vm3.sh migrate-db
+./scripts/vm3.sh setup-services
+./scripts/vm3.sh setup-nginx
+./scripts/vm3.sh sync-env
+```
+The application will be served on port `8889` through Nginx.
