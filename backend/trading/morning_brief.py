@@ -259,7 +259,20 @@ async def run_morning_brief(
         return {"raw_intel": intel}
 
     try:
-        raw_brief_text = await swarm_engine.run(preset=preset, inputs=inputs)
+        import os
+        from agent.providers import OpenRouterChatLLM
+        from swarm.engine import SwarmEngine
+        
+        mb_model = os.environ.get("MORNING_BRIEF_MODEL", "perplexity/sonar-pro-search")
+        logger.info(f"[MORNING BRIEF] Using model: {mb_model}")
+        mb_chat = OpenRouterChatLLM(api_key=os.environ.get("OPENROUTER_API_KEY", ""), model=mb_model)
+        mb_engine = SwarmEngine(
+            chat=mb_chat,
+            registry=swarm_engine._registry,
+            skill_loader=swarm_engine._skills,
+            base_trace_dir=swarm_engine._base_trace_dir
+        )
+        raw_brief_text = await mb_engine.run(preset=preset, inputs=inputs)
         import json
         import re
         m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw_brief_text, re.DOTALL)
