@@ -8,7 +8,7 @@ import {
 import { Play, Square, TrendingUp, TrendingDown } from 'lucide-react';
 import { LOCAL_TZ_ABBR, ET_TZ_ABBR, nowET, nowLocal, formatLocalDateTime } from '../utils/time';
 
-const API = process.env.REACT_APP_BACKEND_URL + '/api';
+const API = (process.env.REACT_APP_BACKEND_URL || '') + '/api';
 const n = v => (v != null && v !== '' ? Number(v) : null);
 
 function StatCard({ label, value, sub, color = 'var(--text-primary)', testId }) {

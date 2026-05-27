@@ -3,7 +3,7 @@ import axios from 'axios';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { TrendingUp, TrendingDown, RefreshCw, Target, Shield } from 'lucide-react';
 
-const API = process.env.REACT_APP_BACKEND_URL + '/api';
+const API = (process.env.REACT_APP_BACKEND_URL || '') + '/api';
 
 function fmt(v, decimals = 2) {
   return v != null && v !== 0 ? `$${Number(v).toFixed(decimals)}` : '—';

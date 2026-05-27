@@ -4,7 +4,7 @@ import { useWebSocket } from '../hooks/useWebSocket';
 import { Check, X, Clock, Brain, ChevronRight } from 'lucide-react';
 import { formatLocalDateTime, formatLocalTime, LOCAL_TZ_ABBR } from '../utils/time';
 
-const API = process.env.REACT_APP_BACKEND_URL + '/api';
+const API = (process.env.REACT_APP_BACKEND_URL || '') + '/api';
 
 const AGENT_NODES = [
   { id: 'technical', name: 'Technical Analyst', tier: 'Q', role: 'analyst', col: 0, row: 0 },
