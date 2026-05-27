@@ -1,8 +1,14 @@
 import sqlite3
 import os
+import json
+from pathlib import Path
 
 class SessionSearch:
-    def __init__(self, db_path: str = "data/sessions.db"):
+    def __init__(self, db_path: str | None = None):
+        if db_path is None:
+            db_path = os.environ.get("SESSIONS_DB_PATH", "data/sessions.db")
+        if not Path(db_path).is_absolute():
+            db_path = str(Path(__file__).parent.parent.parent / db_path)
         self.db_path = db_path
         os.makedirs(os.path.dirname(self.db_path) or ".", exist_ok=True)
         self._init_db()

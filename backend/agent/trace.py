@@ -5,6 +5,8 @@ class TraceWriter:
     def __init__(self, run_id: str | None = None, base_dir: str | None = None):
         self.run_id = run_id or str(uuid.uuid4())[:8]
         base = base_dir or os.environ.get("TRACE_DIR", "data/agent_runs")
+        if not Path(base).is_absolute():
+            base = str(Path(__file__).parent.parent.parent / base)
         self.dir = Path(base) / self.run_id
         self.dir.mkdir(parents=True, exist_ok=True)
         self.f = self.dir / "trace.jsonl"

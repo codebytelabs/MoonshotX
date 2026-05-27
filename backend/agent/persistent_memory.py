@@ -16,6 +16,8 @@ class PersistentMemory:
     def __init__(self, memory_dir: str | None = None) -> None:
         if memory_dir is None:
             memory_dir = os.environ.get("MEMORY_DIR", "data/memory")
+        if not Path(memory_dir).is_absolute():
+            memory_dir = str(Path(__file__).parent.parent.parent / memory_dir)
         self._dir = Path(memory_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
         self._file = self._dir / "memory.jsonl"

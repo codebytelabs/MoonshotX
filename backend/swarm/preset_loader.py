@@ -69,8 +69,16 @@ class SwarmPreset:
 
 
 class PresetLoader:
-    def __init__(self, preset_dir: str = "backend/swarm/presets") -> None:
-        self._dir = Path(preset_dir)
+    def __init__(self, preset_dir: str | None = None) -> None:
+        if preset_dir:
+            self._dir = Path(preset_dir)
+        else:
+            import os
+            env_path = os.environ.get("SWARM_PRESET_PATH")
+            if env_path and Path(env_path).is_absolute():
+                self._dir = Path(env_path)
+            else:
+                self._dir = Path(__file__).parent / "presets"
         self._presets: dict[str, SwarmPreset] = {}
         self._load_all()
 

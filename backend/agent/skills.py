@@ -39,7 +39,11 @@ class Skill:
 class SkillLoader:
     def __init__(self, skills_dir: str | None = None) -> None:
         if skills_dir is None:
-            skills_dir = os.environ.get("SKILL_DIR", "backend/skills")
+            env_path = os.environ.get("SKILL_DIR", "backend/skills")
+            if Path(env_path).is_absolute():
+                skills_dir = env_path
+            else:
+                skills_dir = str(Path(__file__).parent.parent / "skills")
         self._dir = Path(skills_dir)
         self._skills: dict[str, Skill] = {}
         self._mtimes: dict[Path, float] = {}
