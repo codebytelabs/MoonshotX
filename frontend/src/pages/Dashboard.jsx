@@ -5,8 +5,9 @@ import { useWebSocket } from '../hooks/useWebSocket';
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Brush
 } from 'recharts';
-import { Play, Square, TrendingUp, TrendingDown } from 'lucide-react';
+import { Play, Square, TrendingUp, TrendingDown, Sunrise } from 'lucide-react';
 import { LOCAL_TZ_ABBR, ET_TZ_ABBR, nowET, nowLocal, formatLocalDateTime } from '../utils/time';
+import MorningBriefModal from './MorningBriefModal';
 
 const API = (process.env.REACT_APP_BACKEND_URL || '') + '/api';
 const n = v => (v != null && v !== '' ? Number(v) : null);
@@ -67,6 +68,7 @@ export default function Dashboard() {
   const [navData, setNavData] = useState([]);
   const [countdown, setCountdown] = useState('');
   const [clocks, setClocks] = useState({ et: '', local: '' });
+  const [showBriefModal, setShowBriefModal] = useState(false);
 
   const fetchNav = useCallback(async (tf) => {
     try {
@@ -198,26 +200,45 @@ export default function Dashboard() {
             <span>Paper Trading</span>
           </div>
         </div>
-        <button
-          data-testid="system-toggle-btn"
-          onClick={toggleSystem}
-          disabled={starting || status.is_halted}
-          style={{
-            background: status.is_running ? 'transparent' : 'rgba(0,229,255,0.1)',
-            border: `1px solid ${status.is_running ? 'rgba(255,59,48,0.5)' : 'var(--border-active)'}`,
-            color: status.is_running ? '#FF3B30' : 'var(--primary)',
-            padding: '8px 20px',
-            fontFamily: 'JetBrains Mono',
-            fontSize: 11,
-            fontWeight: 700,
-            letterSpacing: '0.12em',
-            cursor: starting || status.is_halted ? 'not-allowed' : 'pointer',
-            display: 'flex', alignItems: 'center', gap: 6,
-            opacity: starting ? 0.6 : 1,
-          }}
-        >
-          {status.is_running ? <><Square size={12} /> PAUSE</> : <><Play size={12} /> RESUME</>}
-        </button>
+        <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+          <button
+            onClick={() => setShowBriefModal(true)}
+            style={{
+              background: 'transparent',
+              border: '1px solid var(--border-active)',
+              color: 'var(--primary)',
+              padding: '8px 16px',
+              fontFamily: 'JetBrains Mono',
+              fontSize: 11,
+              fontWeight: 700,
+              letterSpacing: '0.12em',
+              cursor: 'pointer',
+              display: 'flex', alignItems: 'center', gap: 6,
+            }}
+          >
+            <Sunrise size={12} /> MORNING BRIEF
+          </button>
+          <button
+            data-testid="system-toggle-btn"
+            onClick={toggleSystem}
+            disabled={starting || status.is_halted}
+            style={{
+              background: status.is_running ? 'transparent' : 'rgba(0,229,255,0.1)',
+              border: `1px solid ${status.is_running ? 'rgba(255,59,48,0.5)' : 'var(--border-active)'}`,
+              color: status.is_running ? '#FF3B30' : 'var(--primary)',
+              padding: '8px 20px',
+              fontFamily: 'JetBrains Mono',
+              fontSize: 11,
+              fontWeight: 700,
+              letterSpacing: '0.12em',
+              cursor: starting || status.is_halted ? 'not-allowed' : 'pointer',
+              display: 'flex', alignItems: 'center', gap: 6,
+              opacity: starting ? 0.6 : 1,
+            }}
+          >
+            {status.is_running ? <><Square size={12} /> PAUSE</> : <><Play size={12} /> RESUME</>}
+          </button>
+        </div>
       </div>
 
       {/* Stats Grid */}
@@ -529,6 +550,7 @@ export default function Dashboard() {
           </table>
         </div>
       </div>
+      {showBriefModal && <MorningBriefModal onClose={() => setShowBriefModal(false)} />}
     </div>
   );
 }

@@ -607,15 +607,6 @@ async def get_system_events(limit: int = 20):
     return events
 
 
-@api_router.get("/morning-brief")
-async def get_morning_brief():
-    """Return the latest morning intelligence brief (runs T-25min before open)."""
-    brief = await db.morning_briefs.find_one({}, {"_id": 0}, sort=[("created_at", -1)])
-    if not brief:
-        return {"status": "no_brief_yet", "message": "Brief runs 25 minutes before market open"}
-    return brief
-
-
 # ── Enhanced Modules (from trading-system integration) ────────────────────────
 
 @api_router.get("/hybrid-regime")
