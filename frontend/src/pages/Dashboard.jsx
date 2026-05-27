@@ -7,7 +7,7 @@ import {
 } from 'recharts';
 import { Play, Square, TrendingUp, TrendingDown, Sunrise } from 'lucide-react';
 import { LOCAL_TZ_ABBR, ET_TZ_ABBR, nowET, nowLocal, formatLocalDateTime } from '../utils/time';
-import MorningBriefModal from './MorningBriefModal';
+import MorningBriefModal from '../components/MorningBriefModal';
 
 const API = (process.env.REACT_APP_BACKEND_URL || '') + '/api';
 const n = v => (v != null && v !== '' ? Number(v) : null);
