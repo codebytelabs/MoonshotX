@@ -248,7 +248,7 @@ User=ubuntu
 WorkingDirectory=${BOT_DIR}/frontend
 Environment=NODE_ENV=production
 Environment=PORT=${FRONTEND_PORT}
-ExecStart=/usr/bin/npm run start
+ExecStart=/usr/bin/npx serve -s build -l ${FRONTEND_PORT}
 Restart=always
 RestartSec=10
 StandardOutput=append:/tmp/moonshotx_frontend.log
