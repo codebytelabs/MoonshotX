@@ -111,7 +111,7 @@ def get_components():
         _bayesian_mgr = BayesianDecisionEngineUS(mode="normal")
         _memory = PersistentMemory()
         _skill_loader = SkillLoader()
-        _chat = OpenRouterChatLLM(api_key=_active_llm_key, model="openai/gpt-4o")
+        _chat = OpenRouterChatLLM(api_key=_active_llm_key, model="deepseek/deepseek-v4-flash")
         _registry = create_default_registry(_skill_loader, _memory)
         _swarm_engine = SwarmEngine(chat=_chat, registry=_registry, skill_loader=_skill_loader)
         

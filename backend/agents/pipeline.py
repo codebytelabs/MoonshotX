@@ -30,10 +30,10 @@ if LLM_PROVIDER == "ollama":
 else:
     # Default: openrouter
     LLM_PROVIDER   = "openrouter"
-    QUICK_MODEL    = os.environ.get("Openrouter_Quick_Primary_Model",    "google/gemini-2.5-flash-lite-preview-09-2025")
-    QUICK_FALLBACK = os.environ.get("Openrouter_Quick_Backup_Model",     "google/gemini-3.1-flash-lite-preview")
-    DEEP_MODEL     = os.environ.get("Openrouter_Research_Primary_Model", "anthropic/claude-haiku-4-5")
-    DEEP_FALLBACK  = os.environ.get("Openrouter_Research_Backup_Model",  "google/gemini-3.1-flash-lite-preview")
+    QUICK_MODEL    = os.environ.get("Openrouter_Quick_Primary_Model",    "deepseek/deepseek-v4-flash")
+    QUICK_FALLBACK = os.environ.get("Openrouter_Quick_Backup_Model",     "deepseek/deepseek-v4-flash")
+    DEEP_MODEL     = os.environ.get("Openrouter_Research_Primary_Model", "deepseek/deepseek-v4-flash")
+    DEEP_FALLBACK  = os.environ.get("Openrouter_Research_Backup_Model",  "deepseek/deepseek-v4-flash")
     _LLM_API_KEY   = os.environ.get("OPENROUTER_API_KEY", os.environ.get("EMERGENT_LLM_KEY", ""))
 
 logger.info(
