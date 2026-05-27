@@ -225,9 +225,10 @@ class TradingLoop:
             return
 
         max_pos = self.risk.max_positions(regime, portfolio_value)
+        high_grade_mode = False
         if not self.risk.can_add_position(regime, open_count, portfolio_value):
-            logger.info(f"Max positions ({max_pos}) for regime {regime}: {open_count} open")
-            return
+            high_grade_mode = True
+            logger.info(f"Max positions ({max_pos}) for regime {regime}: {open_count} open. Entering High-Grade Mode.")
 
         # ── 7b. Entry scan rate limiter: only scan every 5 min ────────────────
         now_utc = datetime.now(timezone.utc)
@@ -262,7 +263,7 @@ class TradingLoop:
             if fired:
                 logger.info(f"[PRE-MARKET] Fired entries: {fired}")
 
-        if not self.risk.can_add_position(regime, open_count, portfolio_value):
+        if not self.risk.can_add_position(regime, open_count, portfolio_value) and not high_grade_mode:
             return
 
         # ── 8. Load today's morning brief avoid list (once per day) ──────
@@ -277,8 +278,10 @@ class TradingLoop:
 
         # ── 8b. Scan universe (dynamic count based on regime + portfolio) ─
         n_candidates = self.risk.candidates_to_scan(regime, portfolio_value)
+        if high_grade_mode:
+            n_candidates = min(3, n_candidates)  # Save API costs in high-grade mode
         candidates = await self.scanner.get_top_candidates(n=n_candidates, min_bayesian=0.45)
-        logger.info(f"Scanning {len(candidates)}/{n_candidates} candidates (max_pos={max_pos}, regime={regime}, pv=${portfolio_value:,.0f})")
+        logger.info(f"Scanning {len(candidates)}/{n_candidates} candidates (max_pos={max_pos}, regime={regime}, pv=${portfolio_value:,.0f}, high_grade={high_grade_mode})")
 
         can_trade, trade_reason = self.risk.can_trade(regime)
         if not can_trade:
@@ -307,6 +310,18 @@ class TradingLoop:
             md["regime"] = regime
             md["vix"] = regime_data.get("vix", 20)
             md["fear_greed"] = regime_data.get("fear_greed", 50)
+            
+            # Map scanner's composite score (0.0 - 1.2) to ta_score (0 - 100) for Bayesian Engine
+            composite = md.get("composite_score", 0.5)
+            md["ta_score"] = min(100, max(0, int(composite * 100)))
+            
+            # Local Bayesian pre-filter: skip expensive LLM calls if the technical setup is weak
+            prelim_dec = self.bayesian.decide(md)
+            min_post = 0.85 if high_grade_mode else 0.55
+            if prelim_dec.get("posterior", 0.5) < min_post:
+                logger.info(f"Bayesian block {ticker}: posterior {prelim_dec.get('posterior'):.2f} < {min_post} (TA: {md['ta_score']}) — skipping LLM")
+                continue
+
             batch_payload.append({
                 "ticker": ticker,
                 "md": md,
@@ -370,8 +385,60 @@ class TradingLoop:
                     logger.info(f"Per-loop cap reached ({max_new} in {regime}) — deferring remaining approvals")
                     break
                 if not self.risk.can_add_position(regime, open_count, portfolio_value):
-                    logger.info(f"Max positions reached ({open_count}/{max_pos}) — no more entries")
-                    break
+                    conviction = result.get("verdict", {}).get("conviction_score", 0.7)
+                    if conviction >= 0.90:
+                        logger.warning(f"HIGH GRADE SWAP TRIGGERED for {ticker} (conviction: {conviction})")
+                        current_positions = await self.alpaca.get_positions()
+                        if not current_positions:
+                            break
+                        weakest_pos = None
+                        min_unrealized = 999.0
+                        now_utc = datetime.now(timezone.utc)
+                        for pos in current_positions:
+                            sym = pos.get("symbol")
+                            db_pos = await self.db.positions.find_one({"ticker": sym, "status": "open"})
+                            
+                            is_mature = True
+                            if db_pos and "created_at" in db_pos:
+                                try:
+                                    created_at = datetime.fromisoformat(db_pos["created_at"])
+                                    minutes_open = (now_utc - created_at).total_seconds() / 60
+                                    if minutes_open < 30:
+                                        is_mature = False
+                                except Exception as e:
+                                    logger.warning(f"Failed to parse created_at for {sym} during swap check: {e}")
+                            
+                            if not is_mature:
+                                continue
+                                
+                            unrealized = float(pos.get("unrealized_plpc", 0))
+                            if unrealized < min_unrealized:
+                                min_unrealized = unrealized
+                                weakest_pos = pos
+                        if weakest_pos:
+                            weakest_sym = weakest_pos.get("symbol")
+                            logger.warning(f"Closing weakest position {weakest_sym} (unrealized {min_unrealized*100:.2f}%) to fund {ticker}")
+                            try:
+                                await self.alpaca.close_position(weakest_sym)
+                                await self.db.positions.update_one(
+                                    {"ticker": weakest_sym, "status": "open"},
+                                    {"$set": {
+                                        "status": "closed",
+                                        "close_reason": "high_grade_swap",
+                                        "closed_at": datetime.now(timezone.utc).isoformat(),
+                                    }}
+                                )
+                                open_count -= 1
+                                open_tickers.discard(weakest_sym)
+                            except Exception as e:
+                                logger.error(f"Failed to close weakest position {weakest_sym}: {e}")
+                                break
+                        else:
+                            logger.info(f"Could not find a valid position to swap out for {ticker}")
+                            break
+                    else:
+                        logger.info(f"Max positions reached and {ticker} conviction ({conviction}) < 0.90. Skipping.")
+                        break
                 ticker = result["ticker"]
                 md = next((c["md"] for c in batch_payload if c["ticker"] == ticker), {})
                 entry_data = {
