@@ -146,12 +146,22 @@ def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
         if abs(mom_5d) > _MAX_MOM_5D:
             return {"ticker": ticker, "error": f"5d momentum {mom_5d*100:.0f}% exceeds ±{_MAX_MOM_5D*100:.0f}% cap"}
 
-        rsi_score = 1.0 if 40 <= rsi <= 65 else (0.6 if 35 <= rsi <= 70 else 0.2)
+        is_bear_regime = regime in ("fear", "extreme_fear", "bear_mode")
+        
+        if is_bear_regime:
+            # Bear regime: reward bearish momentum and bearish trends
+            rsi_score = 1.0 if 35 <= rsi <= 60 else (0.6 if 30 <= rsi <= 65 else 0.2)
+            mom_score = 1.0 if mom_5d < -0.02 else (0.6 if mom_5d < 0.0 else 0.2)
+            trend_score = 1.0 if not ema_bullish else 0.3
+        else:
+            # Bull/Neutral regime: reward bullish momentum and bullish trends
+            rsi_score = 1.0 if 40 <= rsi <= 65 else (0.6 if 35 <= rsi <= 70 else 0.2)
+            mom_score = 1.0 if mom_5d > 0.02 else (0.6 if mom_5d > 0.0 else 0.2)
+            trend_score = 1.0 if ema_bullish else 0.3
+
         vol_score = min(1.0, vol_ratio / 2.0)
-        mom_score = 1.0 if mom_5d > 0.02 else (0.6 if mom_5d > 0.0 else 0.2)
         # Cap gap contribution to prevent pump-and-dump outliers
         gap_contrib = min(2.0, abs(gap_pct * 10))
-        trend_score = 1.0 if ema_bullish else 0.3
         atr_ok = atr_pct >= 0.005
 
         bayesian_score = round(0.3 * rsi_score + 0.25 * vol_score + 0.25 * mom_score + 0.20 * trend_score, 3)
@@ -200,7 +210,7 @@ class UniverseScanner:
         self._last_discovery: Optional[datetime] = None
         self._discovery_stats: Dict = {}
 
-    async def _discover_universe(self) -> List[str]:
+    async def _discover_universe(self, regime: str = "neutral") -> List[str]:
         """Build the active universe from multiple discovery sources."""
         now = datetime.now(timezone.utc)
 
@@ -230,7 +240,7 @@ class UniverseScanner:
         # ── Source 2: Broad watchlist quick-scan for volume/momentum ───────
         # Fetch data for all broad watchlist stocks, keep those with
         # volume_ratio > 1.3 OR positive 5d momentum
-        watchlist_hot = await self._quick_scan_watchlist()
+        watchlist_hot = await self._quick_scan_watchlist(regime)
         discovered.update(watchlist_hot)
 
         self._dynamic_universe = sorted(discovered)
@@ -250,23 +260,28 @@ class UniverseScanner:
         )
         return self._dynamic_universe
 
-    async def _quick_scan_watchlist(self) -> List[str]:
+    async def _quick_scan_watchlist(self, regime: str = "neutral") -> List[str]:
         """Quick parallel scan of broad watchlist — return tickers with volume spike or uptrend."""
         try:
             results = await asyncio.gather(
-                *[asyncio.to_thread(_fetch_stock_data, t, "neutral") for t in BROAD_WATCHLIST],
+                *[asyncio.to_thread(_fetch_stock_data, t, regime) for t in BROAD_WATCHLIST],
                 return_exceptions=True,
             )
             hot = []
+            is_bear = regime in ("fear", "extreme_fear", "bear_mode")
             for r in results:
                 if isinstance(r, Exception) or not isinstance(r, dict) or r.get("error"):
                     continue
                 vol = r.get("volume_ratio", 0)
                 mom = r.get("momentum_5d", 0)
                 ema_bull = r.get("ema_bullish", False)
-                # Volume spike (>1.3x average) OR strong momentum with trend
-                if vol > 1.3 or (mom > 1.0 and ema_bull):
-                    hot.append(r["ticker"])
+                # Volume spike (>1.3x average) OR strong momentum with trend (or downtrend in bear market)
+                if is_bear:
+                    if vol > 1.3 or (mom < -1.0 and not ema_bull):
+                        hot.append(r["ticker"])
+                else:
+                    if vol > 1.3 or (mom > 1.0 and ema_bull):
+                        hot.append(r["ticker"])
             return hot
         except Exception as e:
             logger.warning(f"Watchlist quick-scan failed: {e}")
@@ -280,7 +295,7 @@ class UniverseScanner:
         if cached and (now - cached["updated_at"]).total_seconds() < _SCORE_CACHE_TTL:
             return cached["data"][:n]
 
-        universe = await self._discover_universe()
+        universe = await self._discover_universe(regime)
         logger.info(f"Scanning {len(universe)} stocks...")
 
         results = await asyncio.gather(

@@ -150,19 +150,34 @@ class TradingLoop:
             positions = await self.alpaca.get_positions()
             if positions:
                 logger.warning(f"[EOD] {mins_to_close:.0f}min to close — force-closing {len(positions)} positions")
-                await self.alpaca.cancel_all_orders()
-                await self.alpaca.close_all_positions()
+                # Tell Alpaca to liquidate all positions and cancel associated orders natively
+                await self.alpaca.close_all_positions(cancel_orders=True)
+                
+                # Wait 3 seconds for market orders to fill
+                await asyncio.sleep(3)
+                
+                # Verify which positions actually closed before marking them closed in our DB
+                remaining_positions = await self.alpaca.get_positions()
+                remaining_tickers = {p.get("symbol") for p in remaining_positions}
+                
+                closed_count = 0
                 for pos in positions:
                     sym = pos.get("symbol", "")
-                    await self.db.positions.update_one(
-                        {"ticker": sym, "status": "open"},
-                        {"$set": {
-                            "status": "closed",
-                            "close_reason": "eod_force_close",
-                            "closed_at": datetime.now(timezone.utc).isoformat(),
-                        }},
-                    )
-                self.broadcast({"type": "eod_close", "count": len(positions), "ts": datetime.now(timezone.utc).isoformat()})
+                    if sym not in remaining_tickers:
+                        unrealized = float(pos.get("unrealized_pl", 0))
+                        await self.db.positions.update_one(
+                            {"ticker": sym, "status": "open"},
+                            {"$set": {
+                                "status": "closed",
+                                "close_reason": "eod_force_close",
+                                "closed_at": datetime.now(timezone.utc).isoformat(),
+                                "realized_pnl": unrealized,
+                            }},
+                        )
+                        closed_count += 1
+                    else:
+                        logger.error(f"[EOD] FATAL: Failed to close {sym} before market close!")
+                self.broadcast({"type": "eod_close", "count": closed_count, "ts": datetime.now(timezone.utc).isoformat()})
 
             # ── Daily market comparison (run once per day after EOD close) ──
             today = datetime.now(timezone.utc).date()
@@ -317,7 +332,7 @@ class TradingLoop:
             
             # Local Bayesian pre-filter: skip expensive LLM calls if the technical setup is weak
             prelim_dec = self.bayesian.decide(md)
-            min_post = 0.85 if high_grade_mode else 0.55
+            min_post = 0.85 if high_grade_mode else 0.70
             if prelim_dec.get("posterior", 0.5) < min_post:
                 logger.info(f"Bayesian block {ticker}: posterior {prelim_dec.get('posterior'):.2f} < {min_post} (TA: {md['ta_score']}) — skipping LLM")
                 continue
@@ -331,8 +346,14 @@ class TradingLoop:
         if not batch_payload:
             logger.info("No candidates passed pre-filter")
             return
+            
+        # Cost Optimization: Sort by bayesian score descending and cap at top 3
+        batch_payload.sort(key=lambda x: x["bayesian_score"], reverse=True)
+        if len(batch_payload) > 3:
+            logger.info(f"Cost optimization: trimming batch from {len(batch_payload)} to top 3")
+            batch_payload = batch_payload[:3]
 
-        logger.info(f"Pre-filter passed {len(batch_payload)}/{len(candidates)} candidates — sending to SwarmEngine")
+        logger.info(f"Pre-filter passed {len(batch_payload)} candidates — sending to SwarmEngine")
 
         # ── 10. Swarm Evaluation (Parallel execution via Swarm Engine) ─────────
         preset = self.preset_loader._presets.get("pretrade_committee_us")
@@ -420,12 +441,18 @@ class TradingLoop:
                             logger.warning(f"Closing weakest position {weakest_sym} (unrealized {min_unrealized*100:.2f}%) to fund {ticker}")
                             try:
                                 await self.alpaca.close_position(weakest_sym)
+                                
+                                # Fetch the last known unrealized_pl for the db update
+                                db_weak_pos = await self.db.positions.find_one({"ticker": weakest_sym, "status": "open"})
+                                realized = db_weak_pos.get("unrealized_pl", 0) if db_weak_pos else 0
+                                
                                 await self.db.positions.update_one(
                                     {"ticker": weakest_sym, "status": "open"},
                                     {"$set": {
                                         "status": "closed",
                                         "close_reason": "high_grade_swap",
                                         "closed_at": datetime.now(timezone.utc).isoformat(),
+                                        "realized_pnl": realized
                                     }}
                                 )
                                 open_count -= 1
@@ -803,11 +830,18 @@ class TradingLoop:
                 upsert=True,
             )
 
-        # Mark closed positions
-        await self.db.positions.update_many(
-            {"ticker": {"$nin": list(alpaca_symbols)}, "status": "open"},
-            {"$set": {"status": "closed", "closed_at": datetime.now(timezone.utc).isoformat()}},
-        )
+        # Mark closed positions and record realized PnL
+        open_db_positions = await self.db.positions.find({"status": "open"}).to_list(None)
+        for db_pos in open_db_positions:
+            if db_pos["ticker"] not in alpaca_symbols:
+                await self.db.positions.update_one(
+                    {"_id": db_pos["_id"]},
+                    {"$set": {
+                        "status": "closed",
+                        "closed_at": datetime.now(timezone.utc).isoformat(),
+                        "realized_pnl": db_pos.get("unrealized_pl", 0)
+                    }}
+                )
 
         self.broadcast({
             "type": "position_update",
