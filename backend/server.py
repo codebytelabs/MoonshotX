@@ -789,7 +789,7 @@ async def get_performance():
         # append live for chart
         if eq_vals and live_eq > 0 and eq_vals[-1] != live_eq:
             eq_vals.append(live_eq)
-            ts_vals.append(int(datetime.now(timezone.utc).timestamp()))
+            ts_vals.append(int(datetime.datetime.now(datetime.timezone.utc).timestamp()))
 
         now          = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
         day_start    = now - 86_400
