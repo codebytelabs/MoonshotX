@@ -50,51 +50,29 @@ cmd_status() {
   bold "═══ MoonshotX VM4 Status ═══"
   $SSH_CMD 'bash -s' <<REMOTE_EOF
 echo "── Services ──"
-printf "  Backend:  "; systemctl is-active $SERVICE_BOT 2>/dev/null || echo "not found"
-printf "  Frontend: "; systemctl is-active $SERVICE_FRONT 2>/dev/null || echo "not found"
-printf "  Nginx:    "; systemctl is-active nginx 2>/dev/null || echo "not found"
-printf "  MongoDB:  "
-if sudo docker ps --filter name=moonshot-mongo --format '{{.Status}}' 2>/dev/null | grep -q '^Up'; then
-  echo "active (docker)"
-elif systemctl is-active mongod >/dev/null 2>&1; then
-  echo "active (systemd)"
-else
-  echo "down"
-fi
+printf "  Backend (Alpaca): "; systemctl is-active moonshotx-backend.service 2>/dev/null || echo "not found"
+printf "  Backend (IBKR):   "; systemctl is-active moonshotx-backend-ibkr.service 2>/dev/null || echo "not found"
+printf "  Frontend:         "; systemctl is-active moonshotx-frontend.service 2>/dev/null || echo "not found"
+printf "  Nginx:            "; systemctl is-active nginx 2>/dev/null || echo "not found"
 
 echo ""
 echo "── Ports ──"
-ss -tlnp 2>/dev/null | grep -E ':(${API_PORT}|${FRONTEND_PORT}|${NGINX_PORT}) ' | awk '{print "  " \$4}' || echo "  (none)"
-
-echo ""
-echo "── Backend ──"
-python3 -c '
-import json, urllib.request
-try:
-    r = urllib.request.urlopen("http://localhost:${API_PORT}/api/system/status", timeout=5)
-    d = json.loads(r.read())
-    print("  Status: " + d.get("status", "unknown"))
-    print("  Regime: " + d.get("regime", "unknown"))
-except Exception as ex:
-    print("  API not responding: " + str(ex))
-'
-
-echo ""
-echo "── Last 3 log lines ──"
-tail -3 /tmp/moonshotx_backend.log 2>/dev/null || tail -3 ${BOT_DIR}/logs/backend.log 2>/dev/null || echo "  No logs"
+ss -tlnp 2>/dev/null | grep -E ':(8001|8002|3000|8889|8890) ' | awk '{print "  " \$4}' || echo "  (none)"
 REMOTE_EOF
 }
 
 cmd_start() {
   bold "Starting MoonshotX on VM4..."
   remote "
-    sudo systemctl start $SERVICE_BOT
-    sudo systemctl start $SERVICE_FRONT
+    sudo systemctl start moonshotx-backend.service
+    sudo systemctl start moonshotx-backend-ibkr.service
+    sudo systemctl start moonshotx-frontend.service
     sudo systemctl start nginx
     sleep 3
-    printf 'Backend:  '; systemctl is-active $SERVICE_BOT
-    printf 'Frontend: '; systemctl is-active $SERVICE_FRONT
-    printf 'Nginx:    '; systemctl is-active nginx
+    printf 'Backend (Alpaca): '; systemctl is-active moonshotx-backend.service
+    printf 'Backend (IBKR):   '; systemctl is-active moonshotx-backend-ibkr.service
+    printf 'Frontend:         '; systemctl is-active moonshotx-frontend.service
+    printf 'Nginx:            '; systemctl is-active nginx
   "
   green "✅ Started"
 }
@@ -102,10 +80,9 @@ cmd_start() {
 cmd_stop() {
   bold "Stopping MoonshotX on VM4..."
   remote "
-    sudo systemctl stop $SERVICE_BOT
-    sudo systemctl stop $SERVICE_FRONT
-    printf 'Backend:  '; systemctl is-active $SERVICE_BOT || true
-    printf 'Frontend: '; systemctl is-active $SERVICE_FRONT || true
+    sudo systemctl stop moonshotx-backend.service
+    sudo systemctl stop moonshotx-backend-ibkr.service
+    sudo systemctl stop moonshotx-frontend.service
   "
   green "✅ Stopped (nginx still running)"
 }
@@ -113,25 +90,22 @@ cmd_stop() {
 cmd_restart() {
   bold "Restarting MoonshotX on VM4..."
   remote "
-    sudo systemctl restart $SERVICE_BOT
-    sudo systemctl restart $SERVICE_FRONT
+    sudo systemctl restart moonshotx-backend.service
+    sudo systemctl restart moonshotx-backend-ibkr.service
+    sudo systemctl restart moonshotx-frontend.service
     sudo systemctl restart nginx
-    sleep 5
-    printf 'Backend:  '; systemctl is-active $SERVICE_BOT
-    printf 'Frontend: '; systemctl is-active $SERVICE_FRONT
-    printf 'Nginx:    '; systemctl is-active nginx
   "
   green "✅ Restarted"
 }
 
 cmd_logs() {
   bold "Tailing backend logs (Ctrl+C to exit)..."
-  $SSH_CMD "tail -f /tmp/moonshotx_backend.log"
+  $SSH_CMD "tail -f /tmp/moonshotx_backend.log /tmp/moonshotx_backend_ibkr.log"
 }
 
 cmd_errors() {
   bold "Last 50 backend log lines:"
-  remote "tail -50 /tmp/moonshotx_backend.log 2>/dev/null || echo 'No log'"
+  remote "tail -50 /tmp/moonshotx_backend.log /tmp/moonshotx_backend_ibkr.log 2>/dev/null || echo 'No log'"
 }
 
 cmd_deploy() {
@@ -140,7 +114,7 @@ cmd_deploy() {
   cyan "1/4  Syncing code via rsync..."
   SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
   REPO_ROOT="$(dirname "$SCRIPT_DIR")"
-  rsync -avz --exclude '.git' --exclude 'node_modules' --exclude 'venv' --exclude 'backend/venv' --exclude '.env' --exclude '__pycache__' -e "ssh -i $SSH_KEY -o StrictHostKeyChecking=no" "$REPO_ROOT/" "$VM_USER@$VM_IP:$BOT_DIR/"
+  rsync -avz --exclude '.git' --exclude 'node_modules' --exclude 'venv' --exclude 'backend/venv' --exclude '.env' --exclude '.env.ibkr' --exclude '__pycache__' -e "ssh -i $SSH_KEY -o StrictHostKeyChecking=no" "$REPO_ROOT/" "$VM_USER@$VM_IP:$BOT_DIR/"
 
   cyan "2/4  Install Python deps..."
   remote "cd $BOT_DIR/backend && python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt -q 2>&1 | tail -5"
@@ -151,16 +125,12 @@ cmd_deploy() {
   cyan "4/4  Restart services..."
   remote "
     sudo systemctl daemon-reload
-    sudo systemctl restart $SERVICE_BOT
-    sudo systemctl restart $SERVICE_FRONT
+    sudo systemctl restart moonshotx-backend.service
+    sudo systemctl restart moonshotx-backend-ibkr.service
+    sudo systemctl restart moonshotx-frontend.service
     sudo systemctl restart nginx
-    sleep 6
-    printf 'Backend:  '; systemctl is-active $SERVICE_BOT
-    printf 'Frontend: '; systemctl is-active $SERVICE_FRONT
-    printf 'Nginx:    '; systemctl is-active nginx
   "
   green "✅ Deployed and restarted"
-  cmd_health
 }
 
 cmd_ssh() {
@@ -168,57 +138,40 @@ cmd_ssh() {
   $SSH_CMD
 }
 
-cmd_health() {
-  $SSH_CMD 'bash -s' <<REMOTE_EOF
-python3 -c '
-import json, urllib.request
-base = "http://localhost:${API_PORT}"
-checks = [
-    ("/api/system/status",      "System Status"),
-    ("/api/regime",             "Regime Check"),
-    ("/api/account",            "Alpaca Account"),
-]
-for path, label in checks:
-    try:
-        r = urllib.request.urlopen(base + path, timeout=5)
-        d = json.loads(r.read())
-        print(label + ": OK | HTTP " + str(r.status))
-    except Exception as ex:
-        print(label + ": FAIL | " + str(ex))
-'
-REMOTE_EOF
-}
-
 cmd_sync_env() {
-  bold "Syncing local .env to VM4..."
+  bold "Syncing local env configs to VM4..."
   SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
   REPO_ROOT="$(dirname "$SCRIPT_DIR")"
-  scp -i "$SSH_KEY" -o StrictHostKeyChecking=no "$REPO_ROOT/backend/.env" "$VM_USER@$VM_IP:$BOT_DIR/backend/.env" || scp -i "$SSH_KEY" -o StrictHostKeyChecking=no "$REPO_ROOT/.env" "$VM_USER@$VM_IP:$BOT_DIR/backend/.env"
-  remote "chown ubuntu:ubuntu $BOT_DIR/backend/.env && chmod 600 $BOT_DIR/backend/.env"
-  green "✅ .env synced"
-  cyan "Restarting bot with new config..."
-  remote "sudo systemctl restart $SERVICE_BOT && sleep 5 && printf 'Backend: '; systemctl is-active $SERVICE_BOT"
-  green "✅ Backend restarted with updated .env"
-}
-
-cmd_migrate_db() {
-  bold "Initializing runtime directories on VM4..."
+  
+  # Copy .env
+  if [ -f "$REPO_ROOT/backend/.env" ]; then
+    scp -i "$SSH_KEY" -o StrictHostKeyChecking=no "$REPO_ROOT/backend/.env" "$VM_USER@$VM_IP:$BOT_DIR/backend/.env"
+  elif [ -f "$REPO_ROOT/.env" ]; then
+    scp -i "$SSH_KEY" -o StrictHostKeyChecking=no "$REPO_ROOT/.env" "$VM_USER@$VM_IP:$BOT_DIR/backend/.env"
+  fi
+  
+  # Ensure .env.ibkr exists on remote by copying .env and injecting IBKR overrides
   remote "
-    mkdir -p $BOT_DIR
-    cd $BOT_DIR
-    mkdir -p logs
-    echo 'Runtime directories created.'
+    cp $BOT_DIR/backend/.env $BOT_DIR/backend/.env.ibkr
+    sed -i '/EXECUTION_MODE/d' $BOT_DIR/backend/.env.ibkr
+    sed -i '/DB_NAME/d' $BOT_DIR/backend/.env.ibkr
+    echo 'EXECUTION_MODE=ibkr' >> $BOT_DIR/backend/.env.ibkr
+    echo 'DB_NAME=moonshotx_ibkr' >> $BOT_DIR/backend/.env.ibkr
+    echo 'IBKR_HOST=127.0.0.1' >> $BOT_DIR/backend/.env.ibkr
+    echo 'IBKR_PORT=4002' >> $BOT_DIR/backend/.env.ibkr
+    echo 'IBKR_CLIENT_ID=1' >> $BOT_DIR/backend/.env.ibkr
+    chown ubuntu:ubuntu $BOT_DIR/backend/.env* && chmod 600 $BOT_DIR/backend/.env*
   "
-  green "✅ Directories initialized"
+  green "✅ Environments synced and IBKR overrides applied"
 }
 
 cmd_setup_services() {
   bold "Writing systemd service files on VM4..."
   $SSH_CMD 'sudo bash -s' <<REMOTE_EOF
-# moonshotx-backend.service
+# moonshotx-backend.service (Alpaca)
 cat > /etc/systemd/system/moonshotx-backend.service << 'EOF'
 [Unit]
-Description=MoonshotX Backend
+Description=MoonshotX Backend (Alpaca)
 After=network.target mongod.service
 
 [Service]
@@ -226,7 +179,7 @@ Type=simple
 User=ubuntu
 WorkingDirectory=${BOT_DIR}/backend
 EnvironmentFile=${BOT_DIR}/backend/.env
-ExecStart=${BOT_DIR}/backend/venv/bin/python -m uvicorn server:app --host 0.0.0.0 --port ${API_PORT} --workers 1
+ExecStart=${BOT_DIR}/backend/venv/bin/python -m uvicorn server:app --host 0.0.0.0 --port 8001 --workers 1
 Restart=always
 RestartSec=10
 StandardOutput=append:/tmp/moonshotx_backend.log
@@ -236,7 +189,28 @@ StandardError=append:/tmp/moonshotx_backend.log
 WantedBy=multi-user.target
 EOF
 
-# moonshotx-frontend.service
+# moonshotx-backend-ibkr.service (IBKR)
+cat > /etc/systemd/system/moonshotx-backend-ibkr.service << 'EOF'
+[Unit]
+Description=MoonshotX Backend (IBKR)
+After=network.target mongod.service
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=${BOT_DIR}/backend
+EnvironmentFile=${BOT_DIR}/backend/.env.ibkr
+ExecStart=${BOT_DIR}/backend/venv/bin/python -m uvicorn server:app --host 0.0.0.0 --port 8002 --workers 1
+Restart=always
+RestartSec=10
+StandardOutput=append:/tmp/moonshotx_backend_ibkr.log
+StandardError=append:/tmp/moonshotx_backend_ibkr.log
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# moonshotx-frontend.service (Shared UI on port 3000)
 cat > /etc/systemd/system/moonshotx-frontend.service << 'EOF'
 [Unit]
 Description=MoonshotX Frontend
@@ -247,8 +221,8 @@ Type=simple
 User=ubuntu
 WorkingDirectory=${BOT_DIR}/frontend
 Environment=NODE_ENV=production
-Environment=PORT=${FRONTEND_PORT}
-ExecStart=/usr/bin/npx serve -s build -l ${FRONTEND_PORT}
+Environment=PORT=3000
+ExecStart=/usr/bin/npx serve -s build -l 3000
 Restart=always
 RestartSec=10
 StandardOutput=append:/tmp/moonshotx_frontend.log
@@ -259,20 +233,21 @@ WantedBy=multi-user.target
 EOF
 
 sudo systemctl daemon-reload
-echo "Service files written. Run './scripts/vm4.sh start' to launch."
+echo "Service files written."
 REMOTE_EOF
   green "✅ Systemd services configured on VM4"
 }
 
 cmd_setup_nginx() {
-  bold "Configuring nginx on VM4..."
+  bold "Configuring dual nginx proxy on VM4..."
   $SSH_CMD 'sudo bash -s' <<REMOTE_EOF
 cat > /etc/nginx/sites-available/moonshotx << 'EOF'
+# ALpaca Instance
 server {
-    listen ${NGINX_PORT};
+    listen 8889;
 
     location / {
-        proxy_pass http://127.0.0.1:${FRONTEND_PORT};
+        proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection 'upgrade';
@@ -281,13 +256,41 @@ server {
     }
 
     location /api/ {
-        proxy_pass http://127.0.0.1:${API_PORT};
+        proxy_pass http://127.0.0.1:8001;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
     }
 
     location /ws {
-        proxy_pass http://127.0.0.1:${API_PORT}/ws;
+        proxy_pass http://127.0.0.1:8001/ws;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection 'upgrade';
+        proxy_set_header Host \$host;
+    }
+}
+
+# IBKR Instance
+server {
+    listen 8890;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection 'upgrade';
+        proxy_set_header Host \$host;
+        proxy_cache_bypass \$http_upgrade;
+    }
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8002;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+    }
+
+    location /ws {
+        proxy_pass http://127.0.0.1:8002/ws;
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection 'upgrade';
@@ -300,7 +303,7 @@ ln -sf /etc/nginx/sites-available/moonshotx /etc/nginx/sites-enabled/moonshotx
 nginx -t && sudo systemctl restart nginx
 echo "Nginx configured and restarted."
 REMOTE_EOF
-  green "✅ Nginx configured on VM4"
+  green "✅ Nginx dual-proxy configured on VM4"
 }
 
 # ── Main ─────────────────────────────────────────────────────
@@ -314,33 +317,13 @@ case "${1:-}" in
   errors)          cmd_errors ;;
   deploy)          cmd_deploy ;;
   ssh)             cmd_ssh ;;
-  health)          cmd_health ;;
   "sync-env")      cmd_sync_env ;;
-  migrate-db)      cmd_migrate_db ;;
   setup-services)  cmd_setup_services ;;
   setup-nginx)     cmd_setup_nginx ;;
   *)
     bold "MoonshotX VM4 Remote Control"
     echo ""
-    echo "VM4: ${VM_IP} | User: ${VM_USER} | Dir: ${BOT_DIR}"
-    echo ""
     echo "Usage: $0 <command>"
-    echo ""
-    echo "Core:"
-    echo "  status          Show service status"
-    echo "  start           Start backend + frontend + nginx"
-    echo "  stop            Stop backend + frontend"
-    echo "  restart         Restart all services"
-    echo "  logs            Tail live backend logs (Ctrl+C to exit)"
-    echo "  errors          Show last 50 error log lines"
-    echo "  deploy          Git pull + install deps + rebuild + restart"
-    echo "  health          Quick health check (API + endpoints)"
-    echo "  ssh             Open interactive SSH session to VM4"
-    echo "  sync-env        Copy local .env to VM4 + restart backend"
-    echo ""
-    echo "Setup (run once on a fresh deployment):"
-    echo "  setup-services       Write moonshotx-backend and moonshotx-frontend systemd units"
-    echo "  setup-nginx          Configure nginx reverse proxy"
-    echo "  migrate-db           Initialize runtime directories"
     ;;
 esac
+
