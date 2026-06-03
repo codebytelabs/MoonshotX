@@ -3,7 +3,7 @@ import axios from 'axios';
 import { useNavigate } from 'react-router-dom';
 import { useWebSocket } from '../hooks/useWebSocket';
 import {
-  AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Brush
+  AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Brush, Line, ComposedChart
 } from 'recharts';
 import { Play, Square, TrendingUp, TrendingDown, Sunrise } from 'lucide-react';
 import { LOCAL_TZ_ABBR, ET_TZ_ABBR, nowET, nowLocal, formatLocalDateTime } from '../utils/time';
@@ -61,6 +61,7 @@ export default function Dashboard() {
   const [positions, setPositions] = useState([]);
   const [regime, setRegime] = useState(null);
   const [status, setStatus] = useState({ is_running: false, is_halted: false, loop_count: 0 });
+  const [perf, setPerf] = useState(null);
   const [agentLogs, setAgentLogs] = useState([]);
   const [starting, setStarting] = useState(false);
   const [recentActivity, setRecentActivity] = useState([]);
@@ -69,17 +70,31 @@ export default function Dashboard() {
   const [countdown, setCountdown] = useState('');
   const [clocks, setClocks] = useState({ et: '', local: '' });
   const [showBriefModal, setShowBriefModal] = useState(false);
+  const [showSpy, setShowSpy] = useState(false);
+  const [showQqq, setShowQqq] = useState(false);
 
   const fetchNav = useCallback(async (tf) => {
     try {
       const r = await axios.get(`${API}/nav?timeframe=${tf}`);
-      const pts = (r.data.data || []).map(d => ({
-        ts: d.ts,
-        value: d.value,
-        label: ['5m', '1H'].includes(tf)
-          ? new Date(d.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-          : new Date(d.ts).toLocaleDateString([], { month: 'short', day: 'numeric' }),
-      }));
+      const rawPts = r.data.data || [];
+      const firstVal = rawPts.length > 0 ? rawPts[0].value : 0;
+      let firstSpy = null;
+      let firstQqq = null;
+
+      const pts = rawPts.map(d => {
+        if (d.spy != null && firstSpy == null) firstSpy = d.spy;
+        if (d.qqq != null && firstQqq == null) firstQqq = d.qqq;
+        
+        return {
+          ts: d.ts,
+          value: d.value,
+          spy_norm: (d.spy && firstSpy && firstVal) ? (d.spy / firstSpy) * firstVal : null,
+          qqq_norm: (d.qqq && firstQqq && firstVal) ? (d.qqq / firstQqq) * firstVal : null,
+          label: ['5m', '1H'].includes(tf)
+            ? new Date(d.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            : new Date(d.ts).toLocaleDateString([], { month: 'short', day: 'numeric' }),
+        };
+      });
       setNavData(pts);
     } catch (e) {}
   }, []);
@@ -87,18 +102,20 @@ export default function Dashboard() {
 
   const fetchData = useCallback(async () => {
     try {
-      const [accR, posR, regR, statusR, logsR] = await Promise.all([
+      const [accR, posR, regR, statusR, logsR, perfR] = await Promise.all([
         axios.get(`${API}/account`),
         axios.get(`${API}/positions`),
         axios.get(`${API}/regime`),
         axios.get(`${API}/system/status`),
         axios.get(`${API}/agent-logs?limit=50`),
+        axios.get(`${API}/performance`),
       ]);
       setAccount(accR.data);
       setPositions(posR.data);
       setRegime(regR.data);
       setStatus(statusR.data);
       setAgentLogs(logsR.data);
+      setPerf(perfR.data);
     } catch (e) {}
   }, []);
 
@@ -168,9 +185,9 @@ export default function Dashboard() {
   const isPositive = dailyPnl >= 0;
 
   return (
-    <div style={{ padding: 24 }}>
+    <div style={{ padding: 24 }} className="w-full">
       {/* Header row */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20 }}>
+      <div className="flex flex-col md:flex-row items-start md:items-center justify-between mb-5 gap-4">
         <div>
           <h1 style={{ fontFamily: 'JetBrains Mono', fontSize: 20, fontWeight: 700, letterSpacing: '0.08em', color: 'var(--text-primary)' }}>
             TRADING DASHBOARD
@@ -242,7 +259,7 @@ export default function Dashboard() {
       </div>
 
       {/* Stats Grid */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12, marginBottom: 20 }}>
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 mb-5">
         <StatCard
           testId="portfolio-value-stat"
           label="PORTFOLIO VALUE"
@@ -265,24 +282,45 @@ export default function Dashboard() {
           color="var(--primary)"
         />
         <StatCard
+          testId="win-rate-stat"
+          label="WIN RATE"
+          value={perf ? `${(perf.win_rate * 100).toFixed(1)}%` : '—'}
+          sub={perf ? `${perf.total_trades} trades` : ''}
+          color={perf && perf.win_rate >= 0.5 ? 'var(--success)' : 'var(--danger)'}
+        />
+        <StatCard
+          testId="drawdown-stat"
+          label="MAX DRAWDOWN"
+          value={perf ? `${perf.max_drawdown.toFixed(1)}%` : '—'}
+          sub={perf && Math.abs(perf.max_drawdown) <= 12 ? 'Target ok' : ''}
+          color={perf && Math.abs(perf.max_drawdown) <= 12 ? 'var(--success)' : 'var(--danger)'}
+        />
+        <StatCard
+          testId="roi-stat"
+          label="OVERALL ROI"
+          value={perf ? `${perf.roi >= 0 ? '+' : ''}${perf.roi.toFixed(2)}%` : '—'}
+          sub={perf && perf.total_gain !== undefined ? `$${perf.total_gain.toFixed(2)} total` : perf ? `$${perf.total_pnl.toFixed(2)}` : ''}
+          color={perf && perf.roi >= 0 ? 'var(--success)' : 'var(--danger)'}
+        />
+        <StatCard
           testId="system-loops-stat"
           label="LOOP COUNT"
           value={status.loop_count}
-          sub={status.is_running ? 'Active — 60s cycle' : 'System idle'}
+          sub={status.is_running ? 'Active — 60s' : 'System idle'}
           color={status.is_running ? 'var(--success)' : 'var(--text-muted)'}
         />
       </div>
 
       {/* NAV Chart + Regime row */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 300px', gap: 16, marginBottom: 16 }}>
+      <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-4 mb-4">
         {/* NAV Chart */}
-        <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', padding: '16px 20px 8px' }}>
+        <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', padding: '16px 20px 8px' }} className="overflow-hidden w-full">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
             <div>
               <div style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.15em' }}>PORTFOLIO NAV</div>
               {navData.length >= 2 && (() => {
-                const first = navData[0].value;
-                const last = navData[navData.length - 1].value;
+                const first = perf?.initial_deposit || navData[0].value;
+                const last = portfolioValue || navData[navData.length - 1].value;
                 const diff = last - first;
                 const pct = first > 0 ? (diff / first) * 100 : 0;
                 const color = diff >= 0 ? 'var(--success)' : 'var(--danger)';
@@ -298,7 +336,16 @@ export default function Dashboard() {
                 );
               })()}
             </div>
-            <div style={{ display: 'flex', gap: 4 }}>
+            <div style={{ display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: 12 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, fontFamily: 'JetBrains Mono', color: 'var(--text-muted)', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={showSpy} onChange={e => setShowSpy(e.target.checked)} /> SPY
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, fontFamily: 'JetBrains Mono', color: 'var(--text-muted)', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={showQqq} onChange={e => setShowQqq(e.target.checked)} /> QQQ
+                </label>
+              </div>
+              <div style={{ display: 'flex', gap: 4 }}>
               {TIMEFRAMES.map(tf => (
                 <button key={tf} onClick={() => setNavTimeframe(tf)} style={{
                   padding: '3px 10px', fontSize: 10, fontFamily: 'JetBrains Mono',
@@ -308,11 +355,12 @@ export default function Dashboard() {
                   color: navTimeframe === tf ? 'var(--primary)' : 'var(--text-muted)',
                 }}>{tf}</button>
               ))}
+              </div>
             </div>
           </div>
           {navData.length >= 2 ? (
             <ResponsiveContainer width="100%" height={260}>
-              <AreaChart data={navData} margin={{ top: 8, right: 12, left: 8, bottom: 0 }}>
+              <ComposedChart data={navData} margin={{ top: 8, right: 12, left: 8, bottom: 0 }}>
                 <defs>
                   <linearGradient id="navGrad" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="5%" stopColor="#00E5FF" stopOpacity={0.2} />
@@ -337,10 +385,12 @@ export default function Dashboard() {
                 />
                 <Tooltip
                   contentStyle={{ background: '#0D0D10', border: '1px solid var(--border)', fontFamily: 'JetBrains Mono', fontSize: 11, borderRadius: 0 }}
-                  formatter={v => [`$${v?.toLocaleString('en-US', { minimumFractionDigits: 2 })}`, 'NAV']}
+                  formatter={(v, name) => [`$${v?.toLocaleString('en-US', { minimumFractionDigits: 2 })}`, name === 'value' ? 'NAV' : name === 'spy_norm' ? 'SPY' : 'QQQ']}
                   labelStyle={{ color: 'var(--text-muted)', fontSize: 10 }}
                   cursor={{ stroke: 'rgba(0,229,255,0.3)', strokeWidth: 1 }}
                 />
+                {showSpy && <Line type="monotone" dataKey="spy_norm" stroke="rgba(255,255,255,0.3)" strokeWidth={1} dot={false} isAnimationActive={false} />}
+                {showQqq && <Line type="monotone" dataKey="qqq_norm" stroke="rgba(255,204,0,0.3)" strokeWidth={1} dot={false} isAnimationActive={false} />}
                 <Area type="monotone" dataKey="value" stroke="#00E5FF" fill="url(#navGrad)" strokeWidth={1.5} dot={false} activeDot={{ r: 3, fill: '#00E5FF' }} />
                 <Brush
                   dataKey="label"
@@ -351,7 +401,7 @@ export default function Dashboard() {
                   tickFormatter={() => ''}
                   startIndex={Math.max(0, navData.length - Math.floor(navData.length * 0.4))}
                 />
-              </AreaChart>
+              </ComposedChart>
             </ResponsiveContainer>
           ) : (
             <div style={{ height: 260, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-muted)', fontSize: 11, fontFamily: 'JetBrains Mono' }}>
@@ -440,9 +490,9 @@ export default function Dashboard() {
                         }}>{pos.side?.toUpperCase()}</span>
                       </td>
                       <td style={{ padding: '10px 14px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 12 }}>{pos.qty}</td>
-                      <td style={{ padding: '10px 14px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 12 }}>${n(pos.entry_price)?.toFixed(2)}</td>
-                      <td style={{ padding: '10px 14px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 12, color: 'var(--primary)' }}>${n(pos.current_price)?.toFixed(2)}</td>
-                      <td style={{ padding: '10px 14px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 12 }}>${n(pos.market_value)?.toFixed(0)}</td>
+                      <td style={{ padding: '10px 14px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 12 }}>{n(pos.avg_entry_price || pos.entry_price) != null ? `$${n(pos.avg_entry_price || pos.entry_price).toFixed(2)}` : '—'}</td>
+                      <td style={{ padding: '10px 14px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 12, color: 'var(--primary)' }}>{n(pos.current_price) != null ? `$${n(pos.current_price).toFixed(2)}` : '—'}</td>
+                      <td style={{ padding: '10px 14px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 12 }}>{n(pos.market_value) != null ? `$${n(pos.market_value).toFixed(0)}` : '—'}</td>
                       <td style={{ padding: '10px 14px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 12, color: n(pos.stop_loss) > 0 ? '#FF3B30' : 'var(--text-muted)' }}>
                         {n(pos.stop_loss) > 0 ? `$${n(pos.stop_loss).toFixed(2)}` : '—'}
                       </td>

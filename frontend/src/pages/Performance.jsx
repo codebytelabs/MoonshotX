@@ -1,20 +1,108 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
 import {
-  AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine
+  AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine
 } from 'recharts';
 
 const API = (process.env.REACT_APP_BACKEND_URL || '') + '/api';
 
-function MetricCard({ label, value, sub, color = 'var(--text-primary)', testId }) {
+/* ── Mini stat card ─────────────────────────────────────────────── */
+function Stat({ label, value, sub, color = 'var(--text-primary)', size = 22, testId }) {
   return (
-    <div data-testid={testId} style={{ background: 'var(--surface)', border: '1px solid var(--border)', padding: '16px 20px' }}>
-      <div style={{ fontSize: 9, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.15em', marginBottom: 8 }}>{label}</div>
-      <div style={{ fontSize: 26, fontFamily: 'JetBrains Mono', fontWeight: 300, color }}>{value}</div>
-      {sub && <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>{sub}</div>}
+    <div data-testid={testId} style={{
+      background: 'rgba(255,255,255,0.03)',
+      border: '1px solid var(--border)',
+      padding: '14px 16px',
+    }}>
+      <div style={{ fontSize: 8, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.15em', marginBottom: 6 }}>{label}</div>
+      <div style={{ fontSize: size, fontFamily: 'JetBrains Mono', fontWeight: 300, color, lineHeight: 1 }}>{value ?? '—'}</div>
+      {sub && <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 5 }}>{sub}</div>}
     </div>
   );
 }
+
+/* ── Period block: 4 key metrics in a row ───────────────────────── */
+function PeriodBlock({ label, data, isMain = false }) {
+  if (!data) return null;
+  const wr    = data.win_rate ?? 0;
+  const dd     = data.max_drawdown;    // may be null if insufficient data
+  const sh     = data.sharpe;          // may be null
+  const roi    = data.roi ?? 0;
+  const trades = data.total_trades ?? 0;
+  const pnl    = data.total_pnl ?? 0;
+
+  const roiColor = roi >= 0 ? 'var(--success)' : 'var(--danger)';
+  const wrColor  = wr >= 0.5 ? 'var(--success)' : 'var(--danger)';
+  const ddColor  = dd == null ? 'var(--text-muted)' : Math.abs(dd) <= 12 ? 'var(--success)' : Math.abs(dd) <= 15 ? '#FFCC00' : 'var(--danger)';
+  const shColor  = sh == null ? 'var(--text-muted)' : sh >= 1 ? 'var(--success)' : sh >= 0 ? '#FFCC00' : 'var(--danger)';
+  const pnlColor = pnl >= 0 ? 'var(--success)' : 'var(--danger)';
+
+  const cardBg    = isMain ? 'var(--surface)' : 'rgba(255,255,255,0.02)';
+  const fontSize  = isMain ? 28 : 18;
+  const padding   = isMain ? '20px 24px' : '14px 16px';
+  const headSize  = isMain ? 10 : 8;
+  const headGap   = isMain ? 12 : 8;
+
+  return (
+    <div style={{ background: cardBg, border: '1px solid var(--border)', overflow: 'hidden' }}>
+      {/* Header */}
+      <div style={{
+        padding: isMain ? '12px 24px' : '8px 16px',
+        borderBottom: '1px solid var(--border)',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+        background: isMain ? 'rgba(0,229,255,0.04)' : 'transparent',
+      }}>
+        <span style={{
+          fontFamily: 'JetBrains Mono', fontSize: isMain ? 11 : 9,
+          letterSpacing: '0.15em', color: isMain ? 'var(--primary)' : 'var(--text-muted)',
+          fontWeight: isMain ? 600 : 400,
+        }}>{label}</span>
+        <span style={{ fontFamily: 'JetBrains Mono', fontSize: 9, color: pnlColor }}>
+          {pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} · {trades} trade{trades !== 1 ? 's' : ''}
+        </span>
+      </div>
+
+      {/* 4 metrics */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 0 }}>
+        {[
+          { label: 'WIN RATE',
+            value: trades > 0 ? `${(wr * 100).toFixed(1)}%` : 'N/A',
+            color: trades > 0 ? wrColor : 'var(--text-muted)',
+            sub:   trades > 0 ? (wr >= 0.5 ? '✓ ok' : '✗ below target') : 'no closed trades' },
+          { label: 'MAX DRAWDOWN',
+            value: dd != null ? `${Math.abs(dd).toFixed(1)}%` : 'N/A',
+            color: ddColor,
+            sub:   dd != null ? (Math.abs(dd) <= 12 ? '✓ ok' : '✗ high') : 'need more data' },
+          { label: 'SHARPE RATIO',
+            value: sh != null ? sh.toFixed(2) : 'N/A',
+            color: shColor,
+            sub:   sh != null ? (sh >= 1 ? '✓ good' : sh >= 0 ? '~ ok' : '✗ low') : 'need more data' },
+          { label: 'ROI',
+            value: `${roi >= 0 ? '+' : ''}${roi.toFixed(2)}%`,
+            color: roiColor,
+            sub:   `${pnl >= 0 ? '+' : ''}$${Math.abs(pnl).toFixed(2)}` },
+        ].map(({ label: l, value: v, color: c, sub: s }, idx) => (
+          <div key={l} style={{
+            padding,
+            borderLeft: idx > 0 ? '1px solid var(--border)' : 'none',
+          }}>
+            <div style={{ fontSize: headSize, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.12em', marginBottom: headGap }}>{l}</div>
+            <div style={{ fontSize, fontFamily: 'JetBrains Mono', fontWeight: 300, color: c, lineHeight: 1 }}>{v}</div>
+            <div style={{ fontSize: 9, color: c, opacity: 0.7, marginTop: 5 }}>{s}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ── Chart tooltip ───────────────────────────────────────────────── */
+const ChartTip = ({ contentStyle = {}, formatter }) => (
+  <Tooltip
+    contentStyle={{ background: '#0D0D10', border: '1px solid var(--border)', fontFamily: 'JetBrains Mono', fontSize: 10, ...contentStyle }}
+    formatter={formatter}
+  />
+);
 
 export default function Performance() {
   const [perf, setPerf] = useState(null);
@@ -43,10 +131,19 @@ export default function Performance() {
   });
 
   return (
-    <div style={{ padding: 24 }}>
-      <div style={{ marginBottom: 20 }}>
-        <h1 style={{ fontFamily: 'JetBrains Mono', fontSize: 20, fontWeight: 700, letterSpacing: '0.08em' }}>PERFORMANCE</h1>
-        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>Historical trade analytics — paper trading account</div>
+    <div style={{ padding: 24, maxWidth: 1200 }}>
+
+      {/* Header */}
+      <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 24 }}>
+        <div>
+          <h1 style={{ fontFamily: 'JetBrains Mono', fontSize: 20, fontWeight: 700, letterSpacing: '0.08em', margin: 0 }}>PERFORMANCE</h1>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+            Full bot lifecycle analytics — paper trading account
+          </div>
+        </div>
+        <button onClick={fetchPerf} style={{ background: 'transparent', border: '1px solid var(--border)', color: 'var(--text-muted)', padding: '5px 12px', cursor: 'pointer', fontFamily: 'JetBrains Mono', fontSize: 10 }}>
+          REFRESH
+        </button>
       </div>
 
       {loading ? (
@@ -57,138 +154,114 @@ export default function Performance() {
         </div>
       ) : (
         <>
-          {/* Key Metrics */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 10, marginBottom: 20 }}>
-            <MetricCard testId="total-trades-stat" label="TOTAL TRADES" value={perf.total_trades} />
-            <MetricCard
-              testId="win-rate-stat"
-              label="WIN RATE"
-              value={`${(perf.win_rate * 100).toFixed(1)}%`}
-              color={perf.win_rate >= 0.5 ? 'var(--success)' : 'var(--danger)'}
-              sub={`Target: ≥50%`}
+          {/* ── OVERALL (prominent) ─────────────────────────────────────── */}
+          <div style={{ marginBottom: 4 }}>
+            <div style={{ fontSize: 8, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.2em', marginBottom: 6 }}>
+              FULL BOT LIFETIME PERFORMANCE — CLOSED TRADES ONLY (except where noted)
+            </div>
+            <PeriodBlock label="OVERALL — Since Bot Inception" data={perf.overall} isMain />
+          </div>
+
+          {/* Extra overall stats row */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 10, marginTop: 10, marginBottom: 24 }}>
+            <Stat testId="profit-factor-stat" label="PROFIT FACTOR"
+              value={perf.profit_factor == null ? '∞' : perf.profit_factor?.toFixed(2)}
+              color={perf.profit_factor >= 1.8 ? 'var(--success)' : perf.profit_factor >= 1.2 ? '#FFCC00' : 'var(--danger)'}
+              sub="Target ≥1.8"
             />
-            <MetricCard
-              testId="profit-factor-stat"
-              label="PROFIT FACTOR"
-              value={perf.profit_factor === Infinity ? '∞' : perf.profit_factor?.toFixed(2)}
-              color={perf.profit_factor >= 1.8 ? 'var(--success)' : perf.profit_factor >= 1.2 ? 'var(--warning)' : 'var(--danger)'}
-              sub="Target: ≥1.8"
-            />
-            <MetricCard
-              testId="total-pnl-stat"
-              label="TOTAL P&L"
+            <Stat testId="avg-win-stat"   label="AVG WIN"   value={`$${perf.avg_win?.toFixed(2)}`}  color="var(--success)" />
+            <Stat testId="avg-loss-stat"  label="AVG LOSS"  value={`$${Math.abs(perf.avg_loss)?.toFixed(2)}`} color="var(--danger)" />
+            <Stat testId="total-pnl-stat" label="REALIZED P&L"
               value={`${perf.total_pnl >= 0 ? '+' : ''}$${perf.total_pnl?.toFixed(2)}`}
               color={perf.total_pnl >= 0 ? 'var(--success)' : 'var(--danger)'}
             />
-            <MetricCard
-              testId="max-drawdown-stat"
-              label="MAX DRAWDOWN"
-              value={`${perf.max_drawdown?.toFixed(1)}%`}
-              color={Math.abs(perf.max_drawdown) <= 12 ? 'var(--success)' : Math.abs(perf.max_drawdown) <= 15 ? 'var(--warning)' : 'var(--danger)'}
-              sub="Target: <12%"
+            <Stat testId="unrealized-pnl-stat" label="UNREALIZED P&L"
+              value={`${perf.unrealized_pnl >= 0 ? '+' : ''}$${perf.unrealized_pnl?.toFixed(2)}`}
+              color={perf.unrealized_pnl >= 0 ? 'var(--success)' : 'var(--danger)'}
+              sub="Open positions"
             />
-            <MetricCard
-              testId="avg-win-stat"
-              label="AVG WIN / LOSS"
-              value={`$${perf.avg_win?.toFixed(0)} / $${Math.abs(perf.avg_loss)?.toFixed(0)}`}
-              color="var(--text-primary)"
+            <Stat testId="total-gain-stat" label="TOTAL GAIN"
+              value={`${perf.total_gain >= 0 ? '+' : ''}$${perf.total_gain?.toFixed(2)}`}
+              color={perf.total_gain >= 0 ? 'var(--primary)' : 'var(--danger)'}
+              sub={`vs $${perf.initial_deposit?.toFixed(0)}`}
             />
           </div>
 
-          {/* Charts */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-            {/* Equity Curve */}
-            <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', padding: '20px 20px 12px' }}>
-              <div style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.15em', marginBottom: 16 }}>
-                EQUITY CURVE
+          {/* ── PERIOD BREAKDOWN ────────────────────────────────────────── */}
+          <div style={{ fontSize: 8, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.2em', marginBottom: 8 }}>
+            PERIOD BREAKDOWN — CLOSED TRADES ONLY · unrealized gains on open positions are NOT included
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 8, marginBottom: 24 }}>
+            <PeriodBlock label="DAILY   (last 24 h)"  data={perf.daily}   />
+            <PeriodBlock label="WEEKLY  (last 7 d)"   data={perf.weekly}  />
+            <PeriodBlock label="MONTHLY (last 30 d)"  data={perf.monthly} />
+          </div>
+
+          {/* ── EQUITY CURVE + DRAWDOWN ─────────────────────────────────── */}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 24 }}>
+            <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', padding: '16px 20px 10px' }}>
+              <div style={{ fontSize: 9, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.15em', marginBottom: 12 }}>
+                EQUITY CURVE (ALL-TIME)
               </div>
-              <ResponsiveContainer width="100%" height={200}>
+              <ResponsiveContainer width="100%" height={180}>
                 <AreaChart data={equityCurve}>
                   <defs>
-                    <linearGradient id="eq2" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#00E5FF" stopOpacity={0.2} />
-                      <stop offset="95%" stopColor="#00E5FF" stopOpacity={0} />
+                    <linearGradient id="eqGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%"  stopColor="#00E5FF" stopOpacity={0.2} />
+                      <stop offset="95%" stopColor="#00E5FF" stopOpacity={0}   />
                     </linearGradient>
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.04)" />
                   <XAxis dataKey="i" hide />
                   <YAxis hide domain={['auto', 'auto']} />
-                  <Tooltip
-                    contentStyle={{ background: '#0D0D10', border: '1px solid var(--border)', fontFamily: 'JetBrains Mono', fontSize: 11 }}
-                    formatter={(v) => [`$${v?.toLocaleString()}`, 'Portfolio']}
-                  />
-                  <Area type="monotone" dataKey="value" stroke="#00E5FF" fill="url(#eq2)" strokeWidth={1.5} dot={false} />
+                  <ChartTip formatter={(v) => [`$${v?.toLocaleString()}`, 'Portfolio']} />
+                  <Area type="monotone" dataKey="value" stroke="#00E5FF" fill="url(#eqGrad)" strokeWidth={1.5} dot={false} />
                 </AreaChart>
               </ResponsiveContainer>
             </div>
 
-            {/* Drawdown Chart */}
-            <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', padding: '20px 20px 12px' }}>
-              <div style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.15em', marginBottom: 16 }}>
-                DRAWDOWN
+            <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', padding: '16px 20px 10px' }}>
+              <div style={{ fontSize: 9, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.15em', marginBottom: 12 }}>
+                DRAWDOWN (ALL-TIME)
               </div>
-              <ResponsiveContainer width="100%" height={200}>
+              <ResponsiveContainer width="100%" height={180}>
                 <AreaChart data={drawdownCurve}>
                   <defs>
                     <linearGradient id="ddGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#FF3B30" stopOpacity={0.3} />
-                      <stop offset="95%" stopColor="#FF3B30" stopOpacity={0} />
+                      <stop offset="5%"  stopColor="#FF3B30" stopOpacity={0.3} />
+                      <stop offset="95%" stopColor="#FF3B30" stopOpacity={0}   />
                     </linearGradient>
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.04)" />
                   <XAxis dataKey="i" hide />
                   <YAxis hide domain={['auto', 0]} />
-                  <ReferenceLine y={-12} stroke="rgba(255,204,0,0.3)" strokeDasharray="4 4" />
-                  <ReferenceLine y={-15} stroke="rgba(255,59,48,0.4)" strokeDasharray="4 4" />
-                  <Tooltip
-                    contentStyle={{ background: '#0D0D10', border: '1px solid var(--border)', fontFamily: 'JetBrains Mono', fontSize: 11 }}
-                    formatter={(v) => [`${v?.toFixed(2)}%`, 'Drawdown']}
-                  />
+                  <ReferenceLine y={-12} stroke="rgba(255,204,0,0.35)"  strokeDasharray="4 4" label={{ value: '-12%', fill: '#FFCC00', fontSize: 9, fontFamily: 'JetBrains Mono' }} />
+                  <ReferenceLine y={-15} stroke="rgba(255,59,48,0.45)"  strokeDasharray="4 4" label={{ value: '-15%', fill: '#FF3B30', fontSize: 9, fontFamily: 'JetBrains Mono' }} />
+                  <ChartTip formatter={(v) => [`${v?.toFixed(2)}%`, 'Drawdown']} />
                   <Area type="monotone" dataKey="drawdown" stroke="#FF3B30" fill="url(#ddGrad)" strokeWidth={1.5} dot={false} />
                 </AreaChart>
               </ResponsiveContainer>
             </div>
           </div>
 
-          {/* Win/Loss stats */}
-          <div style={{ marginTop: 16, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-            <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', padding: 20 }}>
-              <div style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.15em', marginBottom: 16 }}>
-                WIN / LOSS DISTRIBUTION
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                {[
-                  { label: 'AVG WIN', value: `$${perf.avg_win?.toFixed(2)}`, color: 'var(--success)' },
-                  { label: 'AVG LOSS', value: `$${perf.avg_loss?.toFixed(2)}`, color: 'var(--danger)' },
-                  { label: 'WINS', value: Math.round(perf.win_rate * perf.total_trades), color: 'var(--success)' },
-                  { label: 'LOSSES', value: Math.round((1 - perf.win_rate) * perf.total_trades), color: 'var(--danger)' },
-                ].map(({ label, value, color }) => (
-                  <div key={label} style={{ padding: '10px 14px', border: '1px solid var(--border)', background: 'rgba(255,255,255,0.02)' }}>
-                    <div style={{ fontSize: 9, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.15em', marginBottom: 4 }}>{label}</div>
-                    <div style={{ fontFamily: 'JetBrains Mono', fontSize: 18, color }}>{value}</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-            <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', padding: 20 }}>
-              <div style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.15em', marginBottom: 16 }}>
-                PERFORMANCE TARGETS
-              </div>
-              {[
-                { label: 'WIN RATE', current: (perf.win_rate * 100).toFixed(1) + '%', target: '≥50%', ok: perf.win_rate >= 0.50 },
-                { label: 'PROFIT FACTOR', current: perf.profit_factor === Infinity ? '∞' : perf.profit_factor?.toFixed(2), target: '≥1.8', ok: perf.profit_factor >= 1.8 },
-                { label: 'MAX DRAWDOWN', current: Math.abs(perf.max_drawdown)?.toFixed(1) + '%', target: '<12%', ok: Math.abs(perf.max_drawdown) <= 12 },
-              ].map(({ label, current, target, ok }) => (
-                <div key={label} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 0', borderBottom: '1px solid var(--border)' }}>
-                  <div style={{ fontSize: 11, color: 'var(--text-secondary)', fontFamily: 'JetBrains Mono' }}>{label}</div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <span style={{ fontFamily: 'JetBrains Mono', fontSize: 13, color: ok ? 'var(--success)' : 'var(--danger)' }}>{current}</span>
-                    <span style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono' }}>target {target}</span>
-                    <span style={{ fontSize: 10, color: ok ? 'var(--success)' : 'var(--danger)' }}>{ok ? '✓' : '✗'}</span>
-                  </div>
+          {/* ── PERFORMANCE TARGETS ──────────────────────────────────────── */}
+          <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', padding: 20 }}>
+            <div style={{ fontSize: 9, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.15em', marginBottom: 16 }}>PERFORMANCE TARGETS — OVERALL</div>
+            {[
+              { label: 'WIN RATE',      current: `${(perf.overall.win_rate * 100).toFixed(1)}%`,              target: '≥50%',  ok: perf.overall.win_rate >= 0.5 },
+              { label: 'PROFIT FACTOR', current: perf.profit_factor == null ? '∞' : perf.profit_factor?.toFixed(2), target: '≥1.8',  ok: perf.profit_factor >= 1.8 },
+              { label: 'MAX DRAWDOWN',  current: `${Math.abs(perf.overall.max_drawdown).toFixed(1)}%`,        target: '<12%',  ok: Math.abs(perf.overall.max_drawdown) <= 12 },
+              { label: 'SHARPE RATIO',  current: perf.overall.sharpe.toFixed(2),                              target: '≥1.0',  ok: perf.overall.sharpe >= 1.0 },
+            ].map(({ label: l, current, target, ok }) => (
+              <div key={l} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '9px 0', borderBottom: '1px solid var(--border)' }}>
+                <div style={{ fontSize: 11, color: 'var(--text-secondary)', fontFamily: 'JetBrains Mono' }}>{l}</div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <span style={{ fontFamily: 'JetBrains Mono', fontSize: 13, color: ok ? 'var(--success)' : 'var(--danger)' }}>{current}</span>
+                  <span style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono' }}>target {target}</span>
+                  <span style={{ fontSize: 11, color: ok ? 'var(--success)' : 'var(--danger)' }}>{ok ? '✓' : '✗'}</span>
                 </div>
-              ))}
-            </div>
+              </div>
+            ))}
           </div>
         </>
       )}

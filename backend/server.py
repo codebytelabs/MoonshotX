@@ -441,7 +441,51 @@ async def get_nav_chart(timeframe: str = "1D"):
     # ── Primary: fetch from Alpaca exchange ───────────────────────────────
     data = await alpaca.get_portfolio_history(period=alpaca_period, timeframe=alpaca_tf)
 
-    if data:
+    if data and len(data) > 0:
+        try:
+            start_iso = data[0]["ts"].replace("+00:00", "Z")
+            end_iso = data[-1]["ts"].replace("+00:00", "Z")
+            market_tf_map = {
+                "5m": "5Min",
+                "1H": "1Hour",
+                "6H": "1Day",
+                "1D": "1Day",
+                "1W": "1Day",
+            }
+            mkt_tf = market_tf_map.get(timeframe, "1Day")
+            bars = await alpaca.get_market_bars_range(["SPY", "QQQ"], mkt_tf, start_iso, end_iso)
+            
+            spy_dict = {b["t"]: b["c"] for b in bars.get("SPY", [])}
+            qqq_dict = {b["t"]: b["c"] for b in bars.get("QQQ", [])}
+
+            spy_date_dict = {k[:10]: v for k, v in spy_dict.items()}
+            qqq_date_dict = {k[:10]: v for k, v in qqq_dict.items()}
+
+            # Merge into data
+            for d in data:
+                ts_iso = d["ts"].replace("+00:00", "Z")
+                date_only = ts_iso[:10]
+                
+                d["spy"] = spy_dict.get(ts_iso, spy_date_dict.get(date_only))
+                d["qqq"] = qqq_dict.get(ts_iso, qqq_date_dict.get(date_only))
+        except Exception as e:
+            logger.warning(f"Failed to fetch benchmark data for NAV chart: {e}")
+
+        # Append live equity to ensure chart ends at reality
+        try:
+            live_account = await alpaca.get_account()
+            live_equity = float(live_account.get("equity", 0))
+            if live_equity > 0:
+                now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                data.append({
+                    "ts": now_iso,
+                    "value": live_equity,
+                    "spy": data[-1].get("spy") if data else None,
+                    "qqq": data[-1].get("qqq") if data else None
+                })
+        except Exception as e:
+            logger.warning(f"Failed to append live equity to NAV chart: {e}")
+
         return {"timeframe": timeframe, "source": "alpaca", "data": data}
 
     # ── Fallback: use MongoDB snapshots ───────────────────────────────────
@@ -559,46 +603,270 @@ async def manual_analyze(ticker: str, request: AnalyzeRequest):
 
 @api_router.get("/performance")
 async def get_performance():
-    # Compute from closed trades
-    trades = await db.positions.find(
-        {"status": "closed", "unrealized_pnl": {"$exists": True}}, {"_id": 0}
-    ).to_list(1000)
+    alpaca, _, _, _, _, _ = get_components()
+    try:
+        import math
+        import datetime
+        from collections import defaultdict
 
-    if not trades:
+        # ── Fetch raw fill activities ──────────────────────────────────────────
+        activities = await asyncio.to_thread(alpaca._get, '/v2/account/activities/FILL')
+        trades = defaultdict(list)
+        for act in activities:
+            trades[act['symbol']].append(act)
+
+        # ── Helper: compute realized trades list with timestamps ───────────────
+        def build_closed_trades(trades_dict):
+            """Returns list of (close_unix_ts, pnl) for every fully closed round-trip."""
+            result = []
+            for symbol, acts in trades_dict.items():
+                acts = sorted(acts, key=lambda x: x['transaction_time'])
+                position = 0.0
+                realized_pnl = 0.0
+                cost_basis = 0.0
+                for act in acts:
+                    qty   = float(act['qty'])
+                    price = float(act['price'])
+                    side  = act['side']
+                    if side == 'buy':
+                        cost_basis += qty * price
+                        position   += qty
+                    elif side == 'sell' and position > 0:
+                        avg_price   = cost_basis / position
+                        pnl         = (price - avg_price) * qty
+                        realized_pnl += pnl
+                        cost_basis  -= avg_price * qty
+                        position    -= qty
+                        if position < 0.001:
+                            try:
+                                dt = datetime.datetime.fromisoformat(
+                                    act['transaction_time'].replace('Z', '+00:00'))
+                                ts = int(dt.timestamp())
+                            except Exception:
+                                ts = 0
+                            result.append((ts, realized_pnl))
+                            realized_pnl = 0.0
+                            position     = 0.0
+                            cost_basis   = 0.0
+            return result
+
+        closed_trades = build_closed_trades(trades)
+
+        # ── Helper: trade stats from a list of (ts, pnl) ──────────────────────
+        def trade_stats_from(closed, since_ts=None, until_ts=None):
+            filtered = [(ts, pnl) for ts, pnl in closed
+                        if (since_ts is None or ts >= since_ts)
+                        and (until_ts is None or ts <= until_ts)]
+            wins   = sum(1 for _, p in filtered if p > 0)
+            losses = sum(1 for _, p in filtered if p <= 0)
+            total  = wins + losses
+            pnl    = sum(p for _, p in filtered)
+            win_pnls  = [p for _, p in filtered if p > 0]
+            loss_pnls = [p for _, p in filtered if p <= 0]
+            sum_w = sum(win_pnls)
+            sum_l = abs(sum(loss_pnls))
+            pf    = sum_w / sum_l if sum_l > 0 else float('inf')
+            return {
+                "total_trades":  total,
+                "win_rate":      round(wins / total, 4) if total > 0 else 0,
+                "total_pnl":     round(pnl, 2),
+                "avg_win":       round(sum_w / len(win_pnls), 2) if win_pnls else 0,
+                "avg_loss":      round(sum(loss_pnls) / len(loss_pnls), 2) if loss_pnls else 0,
+                "profit_factor": round(pf, 3) if pf != float('inf') else None,
+            }
+
+        # ── Helper: equity-based metrics ───────────────────────────────────────
+        def equity_metrics(eq_series, ann=252, min_bars_for_sharpe=20):
+            """
+            Compute max_drawdown, roi, and optionally sharpe from an equity series.
+
+            Sharpe is ONLY computed when we have >= min_bars_for_sharpe data points
+            (default 20). With fewer bars the annualised number is statistically
+            meaningless and misleadingly large. We return None so the UI shows N/A.
+
+            ann = annualisation factor per bar resolution:
+              252   for 1D
+              1638  for 1H  (252 * 6.5)
+              6552  for 15Min (252 * 26)
+            """
+            if not eq_series or len(eq_series) < 2:
+                return {"max_drawdown": None, "sharpe": None, "roi": None}
+
+            peak   = eq_series[0]
+            max_dd = 0.0
+            for e in eq_series:
+                if e > peak:
+                    peak = e
+                dd = (e - peak) / peak if peak > 0 else 0
+                if dd < max_dd:
+                    max_dd = dd
+
+            roi = ((eq_series[-1] - eq_series[0]) / eq_series[0]) * 100 if eq_series[0] > 0 else 0
+
+            # Only compute Sharpe when we have enough bars for statistical validity
+            bar_returns = [
+                (eq_series[i] - eq_series[i-1]) / eq_series[i-1]
+                for i in range(1, len(eq_series)) if eq_series[i-1] > 0
+            ]
+            non_zero = [r for r in bar_returns if abs(r) > 1e-8]
+            if len(non_zero) >= min_bars_for_sharpe:
+                mean_r = sum(non_zero) / len(non_zero)
+                var    = sum((r - mean_r) ** 2 for r in non_zero) / (len(non_zero) - 1)
+                std_r  = math.sqrt(var) if var > 0 else 0
+                sharpe = (mean_r / std_r) * math.sqrt(ann) if std_r > 0 else None
+            else:
+                sharpe = None   # Too few bars → don't show a misleading number
+
+            return {
+                "max_drawdown": round(max_dd * 100, 2),
+                "sharpe":       round(sharpe, 2) if sharpe is not None else None,
+                "roi":          round(roi, 2),
+            }
+
+        # ── Helper: trade-level Sharpe (works with any number of trades >= 3) ──
+        def trade_sharpe(closed_list, since_ts=None, until_ts=None):
+            """
+            Compute Sharpe from individual closed trade PnL values.
+            This is always valid even with a short history — it measures
+            consistency of wins vs losses across trades, annualised naively
+            by assuming ~252 trading-day trades per year (very rough).
+            Returns None if < 3 closed trades in the window.
+            """
+            filtered = [pnl for ts, pnl in closed_list
+                        if (since_ts is None or ts >= since_ts)
+                        and (until_ts is None or ts <= until_ts)]
+            if len(filtered) < 3:
+                return None
+            mean_r = sum(filtered) / len(filtered)
+            var    = sum((r - mean_r) ** 2 for r in filtered) / (len(filtered) - 1)
+            std_r  = math.sqrt(var) if var > 0 else 0
+            return round((mean_r / std_r) * math.sqrt(252), 2) if std_r > 0 else None
+
+        # ── Fetch portfolio history at the right resolution per period ──────────
+        # Overall: 1 year, daily bars (252 points for solid Sharpe)
+        # Monthly: 1 month, daily bars
+        # Weekly:  1 week,  hourly bars (168 points)
+        # Daily:   1 day,   15-min bars (96 points for real intraday metrics)
+        async def fetch_equity(period: str, timeframe: str):
+            h = await asyncio.to_thread(
+                alpaca._get,
+                f'/v2/account/portfolio/history?period={period}&timeframe={timeframe}')
+            eqs = h.get('equity', []) or []
+            tss = h.get('timestamp', []) or []
+            pairs = [(ts, eq) for ts, eq in zip(tss, eqs) if eq is not None and eq > 0]
+            return [p[1] for p in pairs]
+
+        hist_overall, hist_monthly, hist_weekly, hist_daily = await asyncio.gather(
+            fetch_equity('1A', '1D'),
+            fetch_equity('1M', '1D'),
+            fetch_equity('1W', '1H'),
+            fetch_equity('1D', '15Min'),
+        )
+        
+        # Append live equity to series
+        try:
+            live_acct = await alpaca.get_account()
+            live_eq = float(live_acct.get("equity", 0))
+            if live_eq > 0:
+                if hist_overall and hist_overall[-1] != live_eq: hist_overall.append(live_eq)
+                if hist_monthly and hist_monthly[-1] != live_eq: hist_monthly.append(live_eq)
+                if hist_weekly and hist_weekly[-1] != live_eq: hist_weekly.append(live_eq)
+                if hist_daily and hist_daily[-1] != live_eq: hist_daily.append(live_eq)
+        except Exception as e:
+            logger.warning(f"Failed to fetch live equity for performance: {e}")
+            live_eq = hist_overall[-1] if hist_overall else 5000.0
+
+        # For the equity curve chart we use the overall 1Y daily series
+        # Use the overall timestamps too (re-fetch to get ts alongside eq)
+        h_chart = await asyncio.to_thread(
+            alpaca._get, '/v2/account/portfolio/history?period=1A&timeframe=1D')
+        chart_eqs = h_chart.get('equity', []) or []
+        chart_ts  = h_chart.get('timestamp', []) or []
+        chart_pairs = [(ts, eq) for ts, eq in zip(chart_ts, chart_eqs) if eq is not None and eq > 0]
+        eq_vals = [p[1] for p in chart_pairs]
+        ts_vals = [p[0] for p in chart_pairs]
+        
+        # append live for chart
+        if eq_vals and live_eq > 0 and eq_vals[-1] != live_eq:
+            eq_vals.append(live_eq)
+            ts_vals.append(int(datetime.now(timezone.utc).timestamp()))
+
+        now          = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+        day_start    = now - 86_400
+        week_start   = now - 7  * 86_400
+        month_start  = now - 30 * 86_400
+
+        # ── Compute equity metrics per period ─────────────────────────────────
+        # annualisation factor differs per bar resolution:
+        #   1D bars  → 252 trading days/yr
+        #   1H bars  → 252 * 6.5 ≈ 1638 trading hours/yr
+        #   15Min    → 252 * 26  ≈ 6552 bars/yr
+        # Sharpe requires >= 20 non-zero bars; with fewer bars we use trade_sharpe.
+        overall_eq  = equity_metrics(hist_overall,  ann=252,  min_bars_for_sharpe=20)
+        monthly_eq  = equity_metrics(hist_monthly,  ann=252,  min_bars_for_sharpe=15)
+        weekly_eq   = equity_metrics(hist_weekly,   ann=1638, min_bars_for_sharpe=20)
+        daily_eq    = equity_metrics(hist_daily,    ann=6552, min_bars_for_sharpe=30)
+
+        # For periods where equity-based Sharpe is unavailable, fall back to trade Sharpe
+        closed_pnl_list = [(ts, pnl) for ts, pnl in closed_trades]
+        if overall_eq["sharpe"] is None:
+            overall_eq["sharpe"] = trade_sharpe(closed_pnl_list)
+        if monthly_eq["sharpe"] is None:
+            monthly_eq["sharpe"] = trade_sharpe(closed_pnl_list, month_start, now)
+        if weekly_eq["sharpe"] is None:
+            weekly_eq["sharpe"] = trade_sharpe(closed_pnl_list, week_start, now)
+        if daily_eq["sharpe"] is None:
+            daily_eq["sharpe"] = trade_sharpe(closed_pnl_list, day_start, now)
+
+        overall_tr  = trade_stats_from(closed_trades)
+        daily_tr    = trade_stats_from(closed_trades, day_start,   now)
+        weekly_tr   = trade_stats_from(closed_trades, week_start,  now)
+        monthly_tr  = trade_stats_from(closed_trades, month_start, now)
+
+        def combine(eq_m, tr_m):
+            return {**eq_m, **tr_m}
+
+        # Compute total gain
+        initial_deposit = hist_overall[0] if hist_overall else 5000.0
+        total_gain = live_eq - initial_deposit
+        unrealized_pnl = total_gain - overall_tr["total_pnl"]
+
         return {
-            "total_trades": 0, "win_rate": 0, "profit_factor": 0,
-            "total_pnl": 0, "avg_win": 0, "avg_loss": 0,
-            "max_drawdown": 0, "sharpe": 0,
-            "regime_breakdown": {}, "equity_curve": [],
+            # ── Legacy flat fields (dashboard stat cards) ───────────────────
+            "total_trades":  overall_tr["total_trades"],
+            "win_rate":      overall_tr["win_rate"],
+            "profit_factor": overall_tr["profit_factor"],
+            "total_pnl":     overall_tr["total_pnl"],
+            "total_gain":    round(total_gain, 2),
+            "unrealized_pnl": round(unrealized_pnl, 2),
+            "initial_deposit": round(initial_deposit, 2),
+            "avg_win":       overall_tr["avg_win"],
+            "avg_loss":      overall_tr["avg_loss"],
+            "max_drawdown":  overall_eq["max_drawdown"],
+            "roi":           overall_eq["roi"],
+            "sharpe":        overall_eq["sharpe"],
+            "equity_curve":  [round(e, 2) for e in eq_vals[-50:]],
+            "equity_timestamps": ts_vals[-50:],
+            # ── Period breakdowns ────────────────────────────────────────────
+            "overall":  combine(overall_eq, overall_tr),
+            "daily":    combine(daily_eq,   daily_tr),
+            "weekly":   combine(weekly_eq,  weekly_tr),
+            "monthly":  combine(monthly_eq, monthly_tr),
         }
 
-    pnls = [t.get("unrealized_pnl", 0) for t in trades]
-    wins = [p for p in pnls if p > 0]
-    losses = [p for p in pnls if p <= 0]
-
-    profit_factor = sum(wins) / abs(sum(losses)) if losses else float("inf")
-    equity = 50000
-    curve = []
-    peak = equity
-    max_dd = 0
-    for pnl in pnls:
-        equity += pnl
-        if equity > peak:
-            peak = equity
-        dd = (equity - peak) / peak
-        max_dd = min(max_dd, dd)
-        curve.append(round(equity, 2))
-
-    return {
-        "total_trades": len(pnls),
-        "win_rate": round(len(wins) / len(pnls), 4) if pnls else 0,
-        "profit_factor": round(profit_factor, 3),
-        "total_pnl": round(sum(pnls), 2),
-        "avg_win": round(sum(wins) / len(wins), 2) if wins else 0,
-        "avg_loss": round(sum(losses) / len(losses), 2) if losses else 0,
-        "max_drawdown": round(max_dd * 100, 2),
-        "equity_curve": curve[-50:],  # last 50 data points
-    }
+    except Exception as e:
+        logger.error(f"Error fetching performance: {e}")
+        empty = {"max_drawdown": 0, "sharpe": 0, "roi": 0,
+                 "win_rate": 0, "total_trades": 0, "total_pnl": 0,
+                 "avg_win": 0, "avg_loss": 0, "profit_factor": 0}
+        return {
+            "total_trades": 0, "win_rate": 0, "profit_factor": 0,
+            "total_pnl": 0, "total_gain": 0, "unrealized_pnl": 0, "initial_deposit": 5000.0,
+            "avg_win": 0, "avg_loss": 0,
+            "max_drawdown": 0, "roi": 0, "sharpe": 0,
+            "equity_curve": [], "equity_timestamps": [],
+            "overall": empty, "daily": empty, "weekly": empty, "monthly": empty,
+        }
 
 
 @api_router.get("/system-events")
