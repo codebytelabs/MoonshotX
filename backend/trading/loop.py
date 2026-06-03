@@ -147,37 +147,23 @@ class TradingLoop:
             mins_to_close = (next_close_dt - datetime.now(timezone.utc)).total_seconds() / 60
 
         if mins_to_close is not None and mins_to_close <= EOD_CLOSE_MINS:
-            positions = await self.alpaca.get_positions()
-            if positions:
-                logger.warning(f"[EOD] {mins_to_close:.0f}min to close — force-closing {len(positions)} positions")
-                # Tell Alpaca to liquidate all positions and cancel associated orders natively
-                await self.alpaca.close_all_positions(cancel_orders=True)
-                
-                # Wait 3 seconds for market orders to fill
-                await asyncio.sleep(3)
-                
-                # Verify which positions actually closed before marking them closed in our DB
-                remaining_positions = await self.alpaca.get_positions()
-                remaining_tickers = {p.get("symbol") for p in remaining_positions}
-                
-                closed_count = 0
-                for pos in positions:
-                    sym = pos.get("symbol", "")
-                    if sym not in remaining_tickers:
-                        unrealized = float(pos.get("unrealized_pl", 0))
+            today_str = datetime.now(timezone.utc).date().isoformat()
+            if getattr(self, "_last_eod_close_date", None) != today_str:
+                self._last_eod_close_date = today_str
+                positions = await self.alpaca.get_positions()
+                if positions:
+                    logger.warning(f"[EOD] {mins_to_close:.0f}min to close — force-closing {len(positions)} positions")
+                    # Tell Alpaca to liquidate all positions and cancel associated orders natively
+                    await self.alpaca.close_all_positions(cancel_orders=True)
+                    
+                    # Pre-tag the close_reason so _sync_positions records it correctly when they fill
+                    for pos in positions:
                         await self.db.positions.update_one(
-                            {"ticker": sym, "status": "open"},
-                            {"$set": {
-                                "status": "closed",
-                                "close_reason": "eod_force_close",
-                                "closed_at": datetime.now(timezone.utc).isoformat(),
-                                "realized_pnl": unrealized,
-                            }},
+                            {"ticker": pos.get("symbol"), "status": "open"},
+                            {"$set": {"close_reason": "eod_force_close"}}
                         )
-                        closed_count += 1
-                    else:
-                        logger.error(f"[EOD] FATAL: Failed to close {sym} before market close!")
-                self.broadcast({"type": "eod_close", "count": closed_count, "ts": datetime.now(timezone.utc).isoformat()})
+                    
+                    self.broadcast({"type": "eod_close", "count": len(positions), "ts": datetime.now(timezone.utc).isoformat()})
 
             # ── Daily market comparison (run once per day after EOD close) ──
             today = datetime.now(timezone.utc).date()
