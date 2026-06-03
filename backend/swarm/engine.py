@@ -98,10 +98,10 @@ class SwarmEngine:
         # outage, all tasks errored), don't let the swarm block trades. Return
         # a neutral "proceed" advice so the underlying Bayesian gate decides.
         all_failed = task_outputs and all(
-            v.startswith("[Task failed:") or not v.strip()
+            v.startswith("[Task failed:") or v.startswith("[Task timed out]") or not v.strip()
             for v in task_outputs.values()
         )
-        last_failed = final_text.startswith("[Task failed:") or not final_text.strip()
+        last_failed = final_text.startswith("[Task failed:") or final_text.startswith("[Task timed out]") or not final_text.strip()
         if all_failed or last_failed:
             logger.warning(
                 f"[swarm] All tasks failed for preset='{preset.name}' run_id={run_id} "

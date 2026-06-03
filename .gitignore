@@ -94,3 +94,14 @@ data/sessions.db
 data/sessions.db-journal
 data/sessions.db-shm
 data/sessions.db-wal
+
+# Temp analysis scripts
+backend/analyze_*.py
+backend/check_*.py
+backend/calc_*.py
+backend/fetch_reasoning.py
+backend/find_approved.py
+backend/generate_report_data.py
+backend/local_wins.py
+backend/remote_wins.py
+backend/test_api.py

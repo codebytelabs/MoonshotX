@@ -15,6 +15,7 @@ agents:
 tasks:
   - id: "risk_decision"
     agent_id: "lead_analyst"
+    timeout_ms: 90000
     prompt_template: |
       Evaluate the bull and bear case for {ticker} at {price}.
       Regime: {regime} (Confidence: {regime_confidence})
@@ -24,6 +25,16 @@ tasks:
       Days to Earnings: {days_to_earnings}
       
       First, list the bull factors and bear factors. 
-      Based on your analysis, provide your final verdict as a JSON block matching the SwarmAdvice schema.
+      Based on your analysis, provide your final verdict as a JSON block matching this EXACT schema:
+      ```json
+      {
+        "verdict": "proceed" | "proceed_reduced" | "veto" | "wait",
+        "confidence_adjust": 0.0,
+        "conviction": "high" | "medium" | "low",
+        "thesis_long": "Your bull case...",
+        "thesis_short": "Your bear case...",
+        "risk_gates_triggered": []
+      }
+      ```
 outputs:
   advice_schema_version: 2

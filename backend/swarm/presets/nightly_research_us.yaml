@@ -1,39 +1,24 @@
 name: "nightly_research_us"
 title: "Nightly Research (US)"
-description: "Nightly scanning for setups."
+description: "Nightly scanning for setups in a single zero-shot step."
 agents:
-  - id: "sector_rotation_scanner"
-    role: "Sector Scanner"
-    system_prompt: "Scan for sector rotation."
-    skills: ["sector-rotation", "breadth-stress", "anti-hallucination"]
-  - id: "earnings_calendar_scanner"
-    role: "Earnings Scanner"
-    system_prompt: "Scan earnings calendar."
-    skills: ["kpi-thresholds", "pre-print-drift", "anti-hallucination"]
-  - id: "options_unusual_scanner"
-    role: "Options Scanner"
-    system_prompt: "Scan unusual options activity."
-    skills: ["options-implied-move", "anti-hallucination"]
-  - id: "research_compiler"
-    role: "Research Compiler"
-    system_prompt: "Compile research and save to memory."
-    skills: ["anti-hallucination"]
+  - id: "lead_researcher"
+    role: "Lead Researcher"
+    system_prompt: "You are the Lead Researcher. Scan sectors, earnings, and options to compile nightly research and save to memory."
+    skills: ["sector-rotation", "breadth-stress", "kpi-thresholds", "pre-print-drift", "options-implied-move", "anti-hallucination"]
     tools: ["remember"]
 tasks:
-  - id: "sector_task"
-    agent_id: "sector_rotation_scanner"
-    prompt_template: "Scan sectors."
-  - id: "earnings_task"
-    agent_id: "earnings_calendar_scanner"
-    prompt_template: "Scan earnings."
-  - id: "options_task"
-    agent_id: "options_unusual_scanner"
-    prompt_template: "Scan options."
   - id: "compile_task"
-    agent_id: "research_compiler"
-    depends_on: ["sector_task", "earnings_task", "options_task"]
-    input_from:
-      sector_text: "sector_task"
-      earnings_text: "earnings_task"
-      options_text: "options_task"
-    prompt_template: "Compile research. Sectors:\n{sector_text}\n\nEarnings:\n{earnings_text}\n\nOptions:\n{options_text}"
+    agent_id: "lead_researcher"
+    timeout_ms: 90000
+    prompt_template: |
+      Compile nightly research. 
+      
+      Sectors:
+      {sector_data}
+      
+      Earnings:
+      {earnings_data}
+      
+      Options:
+      {options_data}

@@ -106,7 +106,7 @@ export default function Layout({ children }) {
         </div>
 
         {/* Center stats */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 24 }}>
+        <div className="hidden lg:flex" style={{ alignItems: 'center', gap: 24 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <span style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.1em' }}>REGIME</span>
             <span className={`${regimeClass}`} style={{
@@ -159,16 +159,47 @@ export default function Layout({ children }) {
         </button>
       </header>
 
+      {/* Mobile Stats Row - Only visible on small screens */}
+      <div className="flex lg:hidden overflow-x-auto whitespace-nowrap hide-scrollbar" style={{ 
+        background: 'var(--surface)', 
+        borderBottom: '1px solid var(--border)',
+        padding: '8px 16px',
+        gap: 16,
+        alignItems: 'center'
+      }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.1em' }}>REGIME</span>
+          <span className={`${regimeClass}`} style={{
+            fontFamily: 'JetBrains Mono', fontSize: 10, fontWeight: 700,
+            letterSpacing: '0.12em', padding: '2px 6px', border: '1px solid',
+          }}>
+            {regimeLabel}
+          </span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.1em' }}>LOOPS</span>
+          <span style={{ fontFamily: 'JetBrains Mono', fontSize: 11, color: 'var(--primary)' }}>{systemStatus.loop_count}</span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.1em' }}>LLM $</span>
+          <span style={{ fontFamily: 'JetBrains Mono', fontSize: 11, color: systemStatus.llm_cost_today > 20 ? '#FF3B30' : 'var(--text-secondary)' }}>
+            ${systemStatus.llm_cost_today.toFixed(2)}
+          </span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          {connected ? <Wifi size={12} color="var(--success)" /> : <WifiOff size={12} color="var(--text-muted)" />}
+          <span style={{ fontSize: 10, color: connected ? 'var(--success)' : 'var(--text-muted)', fontFamily: 'JetBrains Mono' }}>
+            {connected ? 'LIVE' : 'OFFLINE'}
+          </span>
+        </div>
+      </div>
+
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
-        {/* Sidebar */}
-        <nav style={{
+        {/* Sidebar - Desktop Only */}
+        <nav className="hidden md:flex flex-col shrink-0 pt-2" style={{
           width: 200,
           borderRight: '1px solid var(--border)',
           background: 'var(--surface)',
-          display: 'flex',
-          flexDirection: 'column',
-          flexShrink: 0,
-          paddingTop: 8,
         }}>
           {NAV_ITEMS.map(({ path, icon: Icon, label }) => {
             const isActive = path === '/'
@@ -212,9 +243,45 @@ export default function Layout({ children }) {
         </nav>
 
         {/* Main Content */}
-        <main style={{ flex: 1, overflow: 'auto', background: 'var(--bg)' }}>
+        <main className="flex-1 overflow-auto pb-[60px] md:pb-0" style={{ background: 'var(--bg)' }}>
           {children}
         </main>
+
+        {/* Mobile Bottom Navigation */}
+        <nav className="md:hidden fixed bottom-0 left-0 right-0 h-[60px] flex justify-around items-center z-50" style={{
+          background: 'var(--surface)',
+          borderTop: '1px solid var(--border)',
+        }}>
+          {NAV_ITEMS.map(({ path, icon: Icon, label }) => {
+            const isActive = path === '/'
+              ? location.pathname === '/'
+              : location.pathname.startsWith(path);
+            return (
+              <NavLink
+                key={path}
+                to={path}
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '4px',
+                  color: isActive ? 'var(--primary)' : 'var(--text-secondary)',
+                  textDecoration: 'none',
+                  fontSize: '9px',
+                  fontWeight: isActive ? 600 : 400,
+                  fontFamily: 'JetBrains Mono',
+                  letterSpacing: '0.05em',
+                  width: '100%',
+                  height: '100%',
+                }}
+              >
+                <Icon size={20} />
+                <span className="hidden sm:inline-block">{label.split(' ')[0]}</span>
+              </NavLink>
+            );
+          })}
+        </nav>
       </div>
     </div>
   );

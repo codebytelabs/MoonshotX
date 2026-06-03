@@ -9,6 +9,7 @@ agents:
 tasks:
   - id: "synth_task"
     agent_id: "market_strategist"
+    timeout_ms: 90000
     prompt_template: |
       Synthesize the market regime based on current data.
       Consider Sentiment (VIX, Fear & Greed), Technicals (200-SMA, ATR), and Breadth (Sector rotation).

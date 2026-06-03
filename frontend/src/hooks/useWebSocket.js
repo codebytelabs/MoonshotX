@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || '';
+const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || (typeof window !== 'undefined' ? window.location.origin : '');
 const WS_URL = BACKEND_URL.replace(/^https/, 'wss').replace(/^http/, 'ws') + '/ws';
 
 export function useWebSocket() {

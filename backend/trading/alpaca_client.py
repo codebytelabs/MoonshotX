@@ -118,9 +118,10 @@ class AlpacaClient:
             logger.error(f"cancel_all_orders error: {e}")
             return 0
 
-    async def close_all_positions(self) -> int:
+    async def close_all_positions(self, cancel_orders: bool = True) -> int:
         try:
-            return await asyncio.to_thread(self._delete, "/v2/positions")
+            url = "/v2/positions?cancel_orders=true" if cancel_orders else "/v2/positions"
+            return await asyncio.to_thread(self._delete, url)
         except Exception as e:
             logger.error(f"close_all_positions error: {e}")
             return 0
@@ -257,3 +258,17 @@ class AlpacaClient:
         except Exception as e:
             logger.warning(f"get_bars {symbol} error: {e}")
             return []
+
+    async def get_market_bars_range(self, symbols: list[str], timeframe: str, start: str, end: str) -> dict:
+        """Get historical bars for multiple symbols in a specific time range."""
+        try:
+            syms = ",".join(symbols)
+            # URL encode start and end if necessary, but Alpaca usually takes ISO standard formats
+            data = await asyncio.to_thread(
+                self._data_get,
+                f"/v2/stocks/bars?symbols={syms}&timeframe={timeframe}&start={start}&end={end}&limit=10000"
+            )
+            return data.get("bars", {})
+        except Exception as e:
+            logger.warning(f"get_market_bars_range {syms} error: {e}")
+            return {}

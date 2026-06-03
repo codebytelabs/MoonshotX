@@ -1,23 +1,14 @@
 name: "postmortem_us"
 title: "Postmortem Review (US)"
-description: "Reviews closed trades to extract lessons."
+description: "Reviews closed trades to extract lessons in a single zero-shot step."
 agents:
-  - id: "trade_reviewer"
-    role: "Trade Reviewer"
-    system_prompt: "Review the trade execution and performance."
+  - id: "lead_postmortem_reviewer"
+    role: "Lead Postmortem Reviewer"
+    system_prompt: "You are the Lead Postmortem Reviewer. Review the trade execution and performance, synthesize lessons learned, and tag them by ticker, regime, setup_type, and close_reason."
     skills: ["regime-stress-us", "multi-factor-us", "anti-hallucination"]
     tools: ["moonshot_data", "remember"]
-  - id: "pattern_synthesizer"
-    role: "Pattern Synthesizer"
-    system_prompt: "Synthesize lessons learned, tagged by ticker, regime, setup_type, close_reason."
-    tools: ["remember"]
 tasks:
-  - id: "review_task"
-    agent_id: "trade_reviewer"
-    prompt_template: "Review trade {ticker}."
   - id: "synth_task"
-    agent_id: "pattern_synthesizer"
-    depends_on: ["review_task"]
-    input_from:
-      review_text: "review_task"
-    prompt_template: "Synthesize and save lessons. Review:\n{review_text}"
+    agent_id: "lead_postmortem_reviewer"
+    timeout_ms: 90000
+    prompt_template: "Review trade {ticker} and synthesize lessons learned. Data:\n{trade_data}"

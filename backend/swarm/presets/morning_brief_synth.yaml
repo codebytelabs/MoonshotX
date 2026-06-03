@@ -1,39 +1,32 @@
 name: "morning_brief_synth"
 advice_schema_version: "raw"
 title: "Morning Brief Synthesizer"
-description: "Generates the morning brief from macro, futures, breadth, and news."
+description: "Generates the morning brief from macro, futures, breadth, and news in a single zero-shot step."
 agents:
-  - id: "macro_analyst"
-    role: "Macro Analyst"
-    system_prompt: "Analyze macro environment."
-    skills: ["regime-stress-us", "breadth-stress", "market-internals", "anti-hallucination"]
-  - id: "futures_reader"
-    role: "Futures Reader"
-    system_prompt: "Analyze overnight futures."
-    skills: ["market-internals", "anti-hallucination"]
-  - id: "breadth_analyst"
-    role: "Breadth Analyst"
-    system_prompt: "Analyze market breadth."
-    skills: ["breadth-stress", "sector-rotation", "anti-hallucination"]
-  - id: "news_synthesizer"
-    role: "News Synthesizer"
-    system_prompt: "Synthesize all morning inputs into JSON matching expected_regime, hot_sectors, avoid_sectors, top_picks, avoid_picks, trading_stance, brief_summary, key_themes, macro_risks."
-    skills: ["anti-hallucination"]
+  - id: "lead_synthesizer"
+    role: "Lead Synthesizer"
+    system_prompt: "You are the Lead Market Synthesizer. Synthesize all morning inputs into JSON matching expected_regime, hot_sectors, avoid_sectors, top_picks, avoid_picks, trading_stance, brief_summary, key_themes, macro_risks."
+    skills: ["regime-stress-us", "breadth-stress", "market-internals", "sector-rotation", "anti-hallucination"]
 tasks:
-  - id: "macro_task"
-    agent_id: "macro_analyst"
-    prompt_template: "Evaluate macro environment. Data:\n{macro_data}\nRegime: {regime}"
-  - id: "futures_task"
-    agent_id: "futures_reader"
-    prompt_template: "Evaluate overnight futures. Data:\n{futures_data}"
-  - id: "breadth_task"
-    agent_id: "breadth_analyst"
-    prompt_template: "Evaluate market breadth. Movers:\n{movers_data}"
   - id: "synth_task"
-    agent_id: "news_synthesizer"
-    depends_on: ["macro_task", "futures_task", "breadth_task"]
-    input_from:
-      macro_text: "macro_task"
-      futures_text: "futures_task"
-      breadth_text: "breadth_task"
-    prompt_template: "Synthesize morning brief JSON. Headlines:\n{headlines_data}\n\nWatchlist:\n{watchlist_data}\n\nMacro:\n{macro_text}\n\nFutures:\n{futures_text}\n\nBreadth:\n{breadth_text}"
+    agent_id: "lead_synthesizer"
+    timeout_ms: 90000
+    prompt_template: |
+      Synthesize the morning brief JSON based on the following data points:
+      
+      Headlines:
+      {headlines_data}
+      
+      Watchlist:
+      {watchlist_data}
+      
+      Macro:
+      {macro_data}
+      
+      Futures:
+      {futures_data}
+      
+      Movers (Breadth):
+      {movers_data}
+      
+      Regime Context: {regime}
