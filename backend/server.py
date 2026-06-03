@@ -68,7 +68,8 @@ state = TradingState()
 trading_task: Optional[asyncio.Task] = None
 
 # ── Trading Components (lazy init) ────────────────────────────────────────────
-_alpaca = None
+_execution_broker = None
+_data_broker = None
 _pipeline = None
 _regime_mgr = None
 _scanner = None
@@ -79,8 +80,8 @@ _trading_loop = None
 
 
 def get_components():
-    global _alpaca, _pipeline, _regime_mgr, _scanner, _risk_mgr, _swarm_engine, _bayesian_mgr, _trading_loop
-    if _alpaca is None:
+    global _execution_broker, _data_broker, _pipeline, _regime_mgr, _scanner, _risk_mgr, _swarm_engine, _bayesian_mgr, _trading_loop
+    if _data_broker is None:
         from trading.alpaca_client import AlpacaClient
         from agents.pipeline import AgentPipeline
         from trading.regime import RegimeManager
@@ -94,18 +95,37 @@ def get_components():
         from agent.registry_default import create_default_registry
         from swarm.engine import SwarmEngine
 
-        _alpaca = AlpacaClient(
+        _data_broker = AlpacaClient(
             api_key=os.environ.get("ALPACA_API_KEY", ""),
             secret_key=os.environ.get("ALPACA_SECRET_KEY", ""),
             base_url=os.environ.get("ALPACA_BASE_URL", "https://paper-api.alpaca.markets"),
         )
+        
+        broker_env = os.environ.get("BROKER", "alpaca").lower()
+        if broker_env == "ibkr":
+            from trading.ibkr_client import IBKRClient
+            _execution_broker = IBKRClient(
+                host=os.environ.get("IBKR_HOST", "127.0.0.1"),
+                port=int(os.environ.get("IBKR_PORT", 4002)),
+                client_id=int(os.environ.get("IBKR_CLIENT_ID", 1))
+            )
+        elif broker_env == "moomoo":
+            from trading.moomoo_client import MoomooClient
+            _execution_broker = MoomooClient(
+                host=os.environ.get("MOOMOO_HOST", "127.0.0.1"),
+                port=int(os.environ.get("MOOMOO_PORT", 11111)),
+                is_paper=True
+            )
+        else:
+            _execution_broker = _data_broker
+
         from agents.pipeline import _LLM_API_KEY as _active_llm_key
         _pipeline = AgentPipeline(
             llm_api_key=_active_llm_key,
             broadcast_fn=lambda data: asyncio.create_task(manager.broadcast(data)),
         )
         _regime_mgr = RegimeManager()
-        _scanner = UniverseScanner(alpaca_client=_alpaca)
+        _scanner = UniverseScanner(data_broker=_data_broker)
         _risk_mgr = RiskManager(db)
         
         _bayesian_mgr = BayesianDecisionEngineUS(mode="normal")
@@ -117,7 +137,8 @@ def get_components():
         
         _trading_loop = TradingLoop(
             db=db,
-            alpaca=_alpaca,
+            broker=_execution_broker,
+            data_broker=_data_broker,
             pipeline=_pipeline,
             regime_manager=_regime_mgr,
             scanner=_scanner,
@@ -126,7 +147,12 @@ def get_components():
             bayesian_engine=_bayesian_mgr,
             broadcast_fn=lambda data: asyncio.create_task(manager.broadcast(data)),
         )
-    return _alpaca, _pipeline, _regime_mgr, _scanner, _risk_mgr, _trading_loop
+    return _execution_broker, _pipeline, _regime_mgr, _scanner, _risk_mgr, _trading_loop
+
+def get_data_broker():
+    if _data_broker is None:
+        get_components()
+    return _data_broker
 
 
 # ── App ───────────────────────────────────────────────────────────────────────
@@ -427,6 +453,7 @@ async def get_nav_chart(timeframe: str = "1D"):
       1W  → 1A  / 1D     (last year,  daily bars)
     """
     alpaca, *_ = get_components()
+    data_broker = get_data_broker()
 
     # Map UI label → (Alpaca period, Alpaca timeframe)
     tf_map = {
@@ -439,7 +466,7 @@ async def get_nav_chart(timeframe: str = "1D"):
     alpaca_period, alpaca_tf = tf_map.get(timeframe, ("6M", "1D"))
 
     # ── Primary: fetch from Alpaca exchange ───────────────────────────────
-    data = await alpaca.get_portfolio_history(period=alpaca_period, timeframe=alpaca_tf)
+    data = await data_broker.get_portfolio_history(period=alpaca_period, timeframe=alpaca_tf)
 
     if data and len(data) > 0:
         try:
@@ -453,7 +480,7 @@ async def get_nav_chart(timeframe: str = "1D"):
                 "1W": "1Day",
             }
             mkt_tf = market_tf_map.get(timeframe, "1Day")
-            bars = await alpaca.get_market_bars_range(["SPY", "QQQ"], mkt_tf, start_iso, end_iso)
+            bars = await data_broker.get_market_bars_range(["SPY", "QQQ"], mkt_tf, start_iso, end_iso)
             
             spy_dict = {b["t"]: b["c"] for b in bars.get("SPY", [])}
             qqq_dict = {b["t"]: b["c"] for b in bars.get("QQQ", [])}
@@ -604,13 +631,15 @@ async def manual_analyze(ticker: str, request: AnalyzeRequest):
 @api_router.get("/performance")
 async def get_performance():
     alpaca, _, _, _, _, _ = get_components()
+    data_broker = get_data_broker()
     try:
         import math
         import datetime
         from collections import defaultdict
 
         # ── Fetch raw fill activities ──────────────────────────────────────────
-        activities = await asyncio.to_thread(alpaca._get, '/v2/account/activities/FILL')
+        # Always use Alpaca for historical activities/nav in hybrid mode
+        activities = await asyncio.to_thread(data_broker._get, '/v2/account/activities/FILL')
         trades = defaultdict(list)
         for act in activities:
             trades[act['symbol']].append(act)
@@ -749,7 +778,7 @@ async def get_performance():
         # Daily:   1 day,   15-min bars (96 points for real intraday metrics)
         async def fetch_equity(period: str, timeframe: str):
             h = await asyncio.to_thread(
-                alpaca._get,
+                data_broker._get,
                 f'/v2/account/portfolio/history?period={period}&timeframe={timeframe}')
             eqs = h.get('equity', []) or []
             tss = h.get('timestamp', []) or []
@@ -779,7 +808,7 @@ async def get_performance():
         # For the equity curve chart we use the overall 1Y daily series
         # Use the overall timestamps too (re-fetch to get ts alongside eq)
         h_chart = await asyncio.to_thread(
-            alpaca._get, '/v2/account/portfolio/history?period=1A&timeframe=1D')
+            data_broker._get, '/v2/account/portfolio/history?period=1A&timeframe=1D')
         chart_eqs = h_chart.get('equity', []) or []
         chart_ts  = h_chart.get('timestamp', []) or []
         chart_pairs = [(ts, eq) for ts, eq in zip(chart_ts, chart_eqs) if eq is not None and eq > 0]

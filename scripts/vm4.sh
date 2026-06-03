@@ -51,13 +51,13 @@ cmd_status() {
   $SSH_CMD 'bash -s' <<REMOTE_EOF
 echo "── Services ──"
 printf "  Backend (Alpaca): "; systemctl is-active moonshotx-backend.service 2>/dev/null || echo "not found"
-printf "  Backend (IBKR):   "; systemctl is-active moonshotx-backend-ibkr.service 2>/dev/null || echo "not found"
+printf "  Backend (Moomoo): "; systemctl is-active moonshotx-backend-moomoo.service 2>/dev/null || echo "not found"
 printf "  Frontend:         "; systemctl is-active moonshotx-frontend.service 2>/dev/null || echo "not found"
 printf "  Nginx:            "; systemctl is-active nginx 2>/dev/null || echo "not found"
 
 echo ""
 echo "── Ports ──"
-ss -tlnp 2>/dev/null | grep -E ':(8001|8002|3000|8889|8890) ' | awk '{print "  " \$4}' || echo "  (none)"
+ss -tlnp 2>/dev/null | grep -E ':(8001|8002|3000|8889|8890|11111) ' | awk '{print "  " \$4}' || echo "  (none)"
 REMOTE_EOF
 }
 
@@ -65,12 +65,12 @@ cmd_start() {
   bold "Starting MoonshotX on VM4..."
   remote "
     sudo systemctl start moonshotx-backend.service
-    sudo systemctl start moonshotx-backend-ibkr.service
+    sudo systemctl start moonshotx-backend-moomoo.service
     sudo systemctl start moonshotx-frontend.service
     sudo systemctl start nginx
     sleep 3
     printf 'Backend (Alpaca): '; systemctl is-active moonshotx-backend.service
-    printf 'Backend (IBKR):   '; systemctl is-active moonshotx-backend-ibkr.service
+    printf 'Backend (Moomoo): '; systemctl is-active moonshotx-backend-moomoo.service
     printf 'Frontend:         '; systemctl is-active moonshotx-frontend.service
     printf 'Nginx:            '; systemctl is-active nginx
   "
@@ -81,7 +81,7 @@ cmd_stop() {
   bold "Stopping MoonshotX on VM4..."
   remote "
     sudo systemctl stop moonshotx-backend.service
-    sudo systemctl stop moonshotx-backend-ibkr.service
+    sudo systemctl stop moonshotx-backend-moomoo.service
     sudo systemctl stop moonshotx-frontend.service
   "
   green "✅ Stopped (nginx still running)"
@@ -91,7 +91,7 @@ cmd_restart() {
   bold "Restarting MoonshotX on VM4..."
   remote "
     sudo systemctl restart moonshotx-backend.service
-    sudo systemctl restart moonshotx-backend-ibkr.service
+    sudo systemctl restart moonshotx-backend-moomoo.service
     sudo systemctl restart moonshotx-frontend.service
     sudo systemctl restart nginx
   "
@@ -100,12 +100,12 @@ cmd_restart() {
 
 cmd_logs() {
   bold "Tailing backend logs (Ctrl+C to exit)..."
-  $SSH_CMD "tail -f /tmp/moonshotx_backend.log /tmp/moonshotx_backend_ibkr.log"
+  $SSH_CMD "tail -f /tmp/moonshotx_backend.log /tmp/moonshotx_backend_moomoo.log"
 }
 
 cmd_errors() {
   bold "Last 50 backend log lines:"
-  remote "tail -50 /tmp/moonshotx_backend.log /tmp/moonshotx_backend_ibkr.log 2>/dev/null || echo 'No log'"
+  remote "tail -50 /tmp/moonshotx_backend.log /tmp/moonshotx_backend_moomoo.log 2>/dev/null || echo 'No log'"
 }
 
 cmd_deploy() {
@@ -114,7 +114,7 @@ cmd_deploy() {
   cyan "1/4  Syncing code via rsync..."
   SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
   REPO_ROOT="$(dirname "$SCRIPT_DIR")"
-  rsync -avz --exclude '.git' --exclude 'node_modules' --exclude 'venv' --exclude 'backend/venv' --exclude '.env' --exclude '.env.ibkr' --exclude '__pycache__' -e "ssh -i $SSH_KEY -o StrictHostKeyChecking=no" "$REPO_ROOT/" "$VM_USER@$VM_IP:$BOT_DIR/"
+  rsync -avz --exclude '.git' --exclude 'node_modules' --exclude 'venv' --exclude 'backend/venv' --exclude '.env' --exclude '.env.moomoo' --exclude '__pycache__' -e "ssh -i $SSH_KEY -o StrictHostKeyChecking=no" "$REPO_ROOT/" "$VM_USER@$VM_IP:$BOT_DIR/"
 
   cyan "2/4  Install Python deps..."
   remote "cd $BOT_DIR/backend && python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt -q 2>&1 | tail -5"
@@ -126,7 +126,7 @@ cmd_deploy() {
   remote "
     sudo systemctl daemon-reload
     sudo systemctl restart moonshotx-backend.service
-    sudo systemctl restart moonshotx-backend-ibkr.service
+    sudo systemctl restart moonshotx-backend-moomoo.service
     sudo systemctl restart moonshotx-frontend.service
     sudo systemctl restart nginx
   "
@@ -150,19 +150,18 @@ cmd_sync_env() {
     scp -i "$SSH_KEY" -o StrictHostKeyChecking=no "$REPO_ROOT/.env" "$VM_USER@$VM_IP:$BOT_DIR/backend/.env"
   fi
   
-  # Ensure .env.ibkr exists on remote by copying .env and injecting IBKR overrides
+  # Ensure .env.moomoo exists on remote by copying .env and injecting Moomoo overrides
   remote "
-    cp $BOT_DIR/backend/.env $BOT_DIR/backend/.env.ibkr
-    sed -i '/EXECUTION_MODE/d' $BOT_DIR/backend/.env.ibkr
-    sed -i '/DB_NAME/d' $BOT_DIR/backend/.env.ibkr
-    echo 'EXECUTION_MODE=ibkr' >> $BOT_DIR/backend/.env.ibkr
-    echo 'DB_NAME=moonshotx_ibkr' >> $BOT_DIR/backend/.env.ibkr
-    echo 'IBKR_HOST=127.0.0.1' >> $BOT_DIR/backend/.env.ibkr
-    echo 'IBKR_PORT=4002' >> $BOT_DIR/backend/.env.ibkr
-    echo 'IBKR_CLIENT_ID=1' >> $BOT_DIR/backend/.env.ibkr
+    cp $BOT_DIR/backend/.env $BOT_DIR/backend/.env.moomoo
+    sed -i '/BROKER/d' $BOT_DIR/backend/.env.moomoo
+    sed -i '/DB_NAME/d' $BOT_DIR/backend/.env.moomoo
+    echo 'BROKER=moomoo' >> $BOT_DIR/backend/.env.moomoo
+    echo 'DB_NAME=moonshotx_moomoo' >> $BOT_DIR/backend/.env.moomoo
+    echo 'MOOMOO_HOST=127.0.0.1' >> $BOT_DIR/backend/.env.moomoo
+    echo 'MOOMOO_PORT=11111' >> $BOT_DIR/backend/.env.moomoo
     chown ubuntu:ubuntu $BOT_DIR/backend/.env* && chmod 600 $BOT_DIR/backend/.env*
   "
-  green "✅ Environments synced and IBKR overrides applied"
+  green "✅ Environments synced and Moomoo overrides applied"
 }
 
 cmd_setup_services() {
@@ -189,22 +188,22 @@ StandardError=append:/tmp/moonshotx_backend.log
 WantedBy=multi-user.target
 EOF
 
-# moonshotx-backend-ibkr.service (IBKR)
-cat > /etc/systemd/system/moonshotx-backend-ibkr.service << 'EOF'
+# moonshotx-backend-moomoo.service (Moomoo)
+cat > /etc/systemd/system/moonshotx-backend-moomoo.service << 'EOF'
 [Unit]
-Description=MoonshotX Backend (IBKR)
+Description=MoonshotX Backend (Moomoo)
 After=network.target mongod.service
 
 [Service]
 Type=simple
 User=ubuntu
 WorkingDirectory=${BOT_DIR}/backend
-EnvironmentFile=${BOT_DIR}/backend/.env.ibkr
+EnvironmentFile=${BOT_DIR}/backend/.env.moomoo
 ExecStart=${BOT_DIR}/backend/venv/bin/python -m uvicorn server:app --host 0.0.0.0 --port 8002 --workers 1
 Restart=always
 RestartSec=10
-StandardOutput=append:/tmp/moonshotx_backend_ibkr.log
-StandardError=append:/tmp/moonshotx_backend_ibkr.log
+StandardOutput=append:/tmp/moonshotx_backend_moomoo.log
+StandardError=append:/tmp/moonshotx_backend_moomoo.log
 
 [Install]
 WantedBy=multi-user.target
@@ -270,7 +269,7 @@ server {
     }
 }
 
-# IBKR Instance
+# Moomoo Instance
 server {
     listen 8890;
 
