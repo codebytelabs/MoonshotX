@@ -471,32 +471,64 @@ async def get_nav_chart(timeframe: str = "1D"):
     if data and len(data) > 0:
         try:
             start_iso = data[0]["ts"].replace("+00:00", "Z")
-            end_iso = data[-1]["ts"].replace("+00:00", "Z")
+            end_iso   = data[-1]["ts"].replace("+00:00", "Z")
+
+            # Map each UI timeframe to the correct Alpaca bar timeframe string
             market_tf_map = {
-                "5m": "5Min",
-                "1H": "1Hour",
-                "6H": "1Day",
-                "1D": "1Day",
-                "1W": "1Day",
+                "5m":  "5Min",
+                "1H":  "1Hour",
+                "6H":  "1Day",
+                "1D":  "1Day",
+                "1W":  "1Day",
             }
             mkt_tf = market_tf_map.get(timeframe, "1Day")
             bars = await data_broker.get_market_bars_range(["SPY", "QQQ"], mkt_tf, start_iso, end_iso)
-            
-            spy_dict = {b["t"]: b["c"] for b in bars.get("SPY", [])}
-            qqq_dict = {b["t"]: b["c"] for b in bars.get("QQQ", [])}
 
-            spy_date_dict = {k[:10]: v for k, v in spy_dict.items()}
-            qqq_date_dict = {k[:10]: v for k, v in qqq_dict.items()}
+            # ── Nearest-prior binary search matching ──────────────────────────
+            # Naive dict-lookup by timestamp string fails for intraday charts:
+            # portfolio bars may be at :00/:15/:30 offsets while index bars are at
+            # :00/:05 etc. The date-only fallback made every intraday point share
+            # the exact same spy/qqq value → flat line. Binary search gives each
+            # portfolio point the most-recent index price at-or-before its time.
+            import bisect as _bisect
+            from datetime import datetime as _dt, timezone as _tz
 
-            # Merge into data
+            def _to_epoch(s: str) -> float:
+                try:
+                    s = s.replace("Z", "+00:00")
+                    return _dt.fromisoformat(s).timestamp()
+                except Exception:
+                    return 0.0
+
+            def _sorted_pairs(bar_list):
+                out = []
+                for b in bar_list:
+                    ep = _to_epoch(b["t"])
+                    if ep > 0:
+                        out.append((ep, float(b["c"])))
+                out.sort()
+                return out
+
+            spy_pairs = _sorted_pairs(bars.get("SPY", []))
+            qqq_pairs = _sorted_pairs(bars.get("QQQ", []))
+            spy_eps   = [p[0] for p in spy_pairs]
+            qqq_eps   = [p[0] for p in qqq_pairs]
+
+            def _nearest(pairs, eps, target):
+                """Most-recent bar at or before target epoch. Falls back to first bar."""
+                if not pairs:
+                    return None
+                idx = _bisect.bisect_right(eps, target) - 1
+                return pairs[max(0, idx)][1]
+
             for d in data:
-                ts_iso = d["ts"].replace("+00:00", "Z")
-                date_only = ts_iso[:10]
-                
-                d["spy"] = spy_dict.get(ts_iso, spy_date_dict.get(date_only))
-                d["qqq"] = qqq_dict.get(ts_iso, qqq_date_dict.get(date_only))
+                ep = _to_epoch(d["ts"])
+                d["spy"] = _nearest(spy_pairs, spy_eps, ep)
+                d["qqq"] = _nearest(qqq_pairs, qqq_eps, ep)
+
         except Exception as e:
             logger.warning(f"Failed to fetch benchmark data for NAV chart: {e}")
+
 
         # Append live equity to ensure chart ends at reality
         try:

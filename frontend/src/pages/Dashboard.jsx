@@ -78,24 +78,37 @@ export default function Dashboard() {
       const r = await axios.get(`${API}/nav?timeframe=${tf}`);
       const rawPts = r.data.data || [];
 
-      // Find the first point where ALL three series (portfolio, SPY, QQQ) have valid data.
-      // This is the shared anchor — all three lines will start at the same dollar value.
-      let anchorVal = null;    // portfolio value at anchor point
-      let anchorSpy = null;    // SPY raw price at anchor point
-      let anchorQqq = null;    // QQQ raw price at anchor point
+      // ── Find shared anchor point ──────────────────────────────────────────
+      // We need ONE point in time where portfolio, SPY and QQQ all have valid
+      // data. All three curves will be pinned to start at the SAME dollar value
+      // at that anchor — giving a true apples-to-apples comparison.
+      let anchorIdx = -1;
+      let anchorVal = null;
+      let anchorSpy = null;
+      let anchorQqq = null;
 
-      for (const d of rawPts) {
+      for (let i = 0; i < rawPts.length; i++) {
+        const d = rawPts[i];
         if (anchorVal === null && d.value > 0) anchorVal = d.value;
-        if (anchorSpy === null && d.spy != null && d.spy > 0) anchorSpy = d.spy;
-        if (anchorQqq === null && d.qqq != null && d.qqq > 0) anchorQqq = d.qqq;
-        if (anchorVal !== null && anchorSpy !== null && anchorQqq !== null) break;
+        if (anchorSpy === null && d.spy  != null && d.spy  > 0) anchorSpy = d.spy;
+        if (anchorQqq === null && d.qqq  != null && d.qqq  > 0) anchorQqq = d.qqq;
+        // All three found at same or prior points — anchor is the latest of the three
+        if (anchorVal !== null && anchorSpy !== null && anchorQqq !== null) {
+          anchorIdx = i;
+          break;
+        }
       }
 
-      const pts = rawPts.map(d => {
-        // Normalize SPY and QQQ so they start at the same dollar value as the portfolio.
-        // Formula: index_value_at_T * (anchor_portfolio / index_value_at_anchor)
-        const spy_norm  = (d.spy  != null && anchorSpy  && anchorVal) ? (d.spy  / anchorSpy)  * anchorVal : null;
-        const qqq_norm  = (d.qqq  != null && anchorQqq  && anchorVal) ? (d.qqq  / anchorQqq)  * anchorVal : null;
+      // If no index data at all, anchorSpy/Qqq stay null → benchmark hidden
+      const pts = rawPts.map((d, i) => {
+        // Only show benchmark lines from the anchor point onwards (no fake
+        // extrapolation before we have real index data).
+        const spy_norm = (i >= anchorIdx && anchorIdx >= 0 && d.spy != null && anchorSpy && anchorVal)
+          ? (d.spy / anchorSpy) * anchorVal
+          : null;
+        const qqq_norm = (i >= anchorIdx && anchorIdx >= 0 && d.qqq != null && anchorQqq && anchorVal)
+          ? (d.qqq / anchorQqq) * anchorVal
+          : null;
 
         return {
           ts: d.ts,
@@ -108,7 +121,7 @@ export default function Dashboard() {
         };
       });
       setNavData(pts);
-    } catch (e) {}
+    } catch (e) { console.error('fetchNav error', e); }
   }, []);
 
 
@@ -401,12 +414,18 @@ export default function Dashboard() {
                 />
                 <Tooltip
                   contentStyle={{ background: '#0D0D10', border: '1px solid var(--border)', fontFamily: 'JetBrains Mono', fontSize: 11, borderRadius: 0 }}
-                  formatter={(v, name) => [`$${v?.toLocaleString('en-US', { minimumFractionDigits: 2 })}`, name === 'value' ? 'NAV' : name === 'spy_norm' ? 'SPY' : 'QQQ']}
+                  formatter={(v, dataKey) => {
+                    const label = dataKey === 'value' ? 'Bot NAV'
+                               : dataKey === 'spy_norm' ? 'SPY (if held)'
+                               : dataKey === 'qqq_norm' ? 'QQQ (if held)'
+                               : dataKey;
+                    return [`$${Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, label];
+                  }}
                   labelStyle={{ color: 'var(--text-muted)', fontSize: 10 }}
                   cursor={{ stroke: 'rgba(0,229,255,0.3)', strokeWidth: 1 }}
                 />
-                {showSpy && <Line type="monotone" dataKey="spy_norm" stroke="#ffffff" strokeWidth={1.5} strokeDasharray="4 3" dot={false} isAnimationActive={false} name="SPY" />}
-                {showQqq && <Line type="monotone" dataKey="qqq_norm" stroke="#FFD700" strokeWidth={1.5} strokeDasharray="4 3" dot={false} isAnimationActive={false} name="QQQ" />}
+                {showSpy && <Line type="monotone" dataKey="spy_norm" stroke="#e0e0e0" strokeWidth={1.5} strokeDasharray="5 3" dot={false} isAnimationActive={false} connectNulls={false} />}
+                {showQqq && <Line type="monotone" dataKey="qqq_norm" stroke="#FFD700" strokeWidth={1.5} strokeDasharray="5 3" dot={false} isAnimationActive={false} connectNulls={false} />}
                 <Area type="monotone" dataKey="value" stroke="#00E5FF" fill="url(#navGrad)" strokeWidth={2} dot={false} activeDot={{ r: 3, fill: '#00E5FF' }} name="NAV" />
                 <Brush
                   dataKey="label"
