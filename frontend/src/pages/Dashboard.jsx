@@ -77,19 +77,31 @@ export default function Dashboard() {
     try {
       const r = await axios.get(`${API}/nav?timeframe=${tf}`);
       const rawPts = r.data.data || [];
-      const firstVal = rawPts.length > 0 ? rawPts[0].value : 0;
-      let firstSpy = null;
-      let firstQqq = null;
+
+      // Find the first point where ALL three series (portfolio, SPY, QQQ) have valid data.
+      // This is the shared anchor — all three lines will start at the same dollar value.
+      let anchorVal = null;    // portfolio value at anchor point
+      let anchorSpy = null;    // SPY raw price at anchor point
+      let anchorQqq = null;    // QQQ raw price at anchor point
+
+      for (const d of rawPts) {
+        if (anchorVal === null && d.value > 0) anchorVal = d.value;
+        if (anchorSpy === null && d.spy != null && d.spy > 0) anchorSpy = d.spy;
+        if (anchorQqq === null && d.qqq != null && d.qqq > 0) anchorQqq = d.qqq;
+        if (anchorVal !== null && anchorSpy !== null && anchorQqq !== null) break;
+      }
 
       const pts = rawPts.map(d => {
-        if (d.spy != null && firstSpy == null) firstSpy = d.spy;
-        if (d.qqq != null && firstQqq == null) firstQqq = d.qqq;
-        
+        // Normalize SPY and QQQ so they start at the same dollar value as the portfolio.
+        // Formula: index_value_at_T * (anchor_portfolio / index_value_at_anchor)
+        const spy_norm  = (d.spy  != null && anchorSpy  && anchorVal) ? (d.spy  / anchorSpy)  * anchorVal : null;
+        const qqq_norm  = (d.qqq  != null && anchorQqq  && anchorVal) ? (d.qqq  / anchorQqq)  * anchorVal : null;
+
         return {
           ts: d.ts,
           value: d.value,
-          spy_norm: (d.spy && firstSpy && firstVal) ? (d.spy / firstSpy) * firstVal : null,
-          qqq_norm: (d.qqq && firstQqq && firstVal) ? (d.qqq / firstQqq) * firstVal : null,
+          spy_norm,
+          qqq_norm,
           label: ['5m', '1H'].includes(tf)
             ? new Date(d.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
             : new Date(d.ts).toLocaleDateString([], { month: 'short', day: 'numeric' }),
@@ -338,11 +350,15 @@ export default function Dashboard() {
             </div>
             <div style={{ display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
               <div style={{ display: 'flex', gap: 12 }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, fontFamily: 'JetBrains Mono', color: 'var(--text-muted)', cursor: 'pointer' }}>
-                  <input type="checkbox" checked={showSpy} onChange={e => setShowSpy(e.target.checked)} /> SPY
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10, fontFamily: 'JetBrains Mono', color: showSpy ? '#ffffff' : 'var(--text-muted)', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={showSpy} onChange={e => setShowSpy(e.target.checked)} />
+                  <span style={{ display: 'inline-block', width: 16, borderTop: '2px dashed #ffffff', opacity: showSpy ? 1 : 0.3 }} />
+                  SPY
                 </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, fontFamily: 'JetBrains Mono', color: 'var(--text-muted)', cursor: 'pointer' }}>
-                  <input type="checkbox" checked={showQqq} onChange={e => setShowQqq(e.target.checked)} /> QQQ
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10, fontFamily: 'JetBrains Mono', color: showQqq ? '#FFD700' : 'var(--text-muted)', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={showQqq} onChange={e => setShowQqq(e.target.checked)} />
+                  <span style={{ display: 'inline-block', width: 16, borderTop: '2px dashed #FFD700', opacity: showQqq ? 1 : 0.3 }} />
+                  QQQ
                 </label>
               </div>
               <div style={{ display: 'flex', gap: 4 }}>
@@ -389,9 +405,9 @@ export default function Dashboard() {
                   labelStyle={{ color: 'var(--text-muted)', fontSize: 10 }}
                   cursor={{ stroke: 'rgba(0,229,255,0.3)', strokeWidth: 1 }}
                 />
-                {showSpy && <Line type="monotone" dataKey="spy_norm" stroke="rgba(255,255,255,0.3)" strokeWidth={1} dot={false} isAnimationActive={false} />}
-                {showQqq && <Line type="monotone" dataKey="qqq_norm" stroke="rgba(255,204,0,0.3)" strokeWidth={1} dot={false} isAnimationActive={false} />}
-                <Area type="monotone" dataKey="value" stroke="#00E5FF" fill="url(#navGrad)" strokeWidth={1.5} dot={false} activeDot={{ r: 3, fill: '#00E5FF' }} />
+                {showSpy && <Line type="monotone" dataKey="spy_norm" stroke="#ffffff" strokeWidth={1.5} strokeDasharray="4 3" dot={false} isAnimationActive={false} name="SPY" />}
+                {showQqq && <Line type="monotone" dataKey="qqq_norm" stroke="#FFD700" strokeWidth={1.5} strokeDasharray="4 3" dot={false} isAnimationActive={false} name="QQQ" />}
+                <Area type="monotone" dataKey="value" stroke="#00E5FF" fill="url(#navGrad)" strokeWidth={2} dot={false} activeDot={{ r: 3, fill: '#00E5FF' }} name="NAV" />
                 <Brush
                   dataKey="label"
                   height={22}
