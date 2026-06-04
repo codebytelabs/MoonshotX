@@ -268,11 +268,18 @@ export default function Dashboard() {
           color="var(--text-primary)"
         />
         <StatCard
+          testId="total-pnl-stat"
+          label="TOTAL P&L"
+          value={perf && perf.total_gain !== undefined ? `${perf.total_gain >= 0 ? '+' : ''}$${perf.total_gain.toFixed(2)}` : '—'}
+          sub={perf ? `${perf.roi >= 0 ? '+' : ''}${perf.roi.toFixed(2)}% all-time` : ''}
+          color={perf && perf.total_gain >= 0 ? 'var(--success)' : 'var(--danger)'}
+        />
+        <StatCard
           testId="daily-pnl-stat"
           label="DAILY P&L"
-          value={dailyPnl !== undefined ? `${isPositive ? '+' : ''}$${dailyPnl.toFixed(2)}` : '—'}
-          sub={`${dailyPnl && portfolioValue ? ((dailyPnl / portfolioValue) * 100).toFixed(2) : '0.00'}% today`}
-          color={isPositive ? 'var(--success)' : 'var(--danger)'}
+          value={perf && perf.daily ? `${perf.daily.total_pnl >= 0 ? '+' : ''}$${perf.daily.total_pnl.toFixed(2)}` : '—'}
+          sub="Realized today"
+          color={perf && perf.daily && perf.daily.total_pnl >= 0 ? 'var(--success)' : 'var(--danger)'}
         />
         <StatCard
           testId="open-positions-stat"
@@ -294,13 +301,6 @@ export default function Dashboard() {
           value={perf ? `${perf.max_drawdown.toFixed(1)}%` : '—'}
           sub={perf && Math.abs(perf.max_drawdown) <= 12 ? 'Target ok' : ''}
           color={perf && Math.abs(perf.max_drawdown) <= 12 ? 'var(--success)' : 'var(--danger)'}
-        />
-        <StatCard
-          testId="roi-stat"
-          label="OVERALL ROI"
-          value={perf ? `${perf.roi >= 0 ? '+' : ''}${perf.roi.toFixed(2)}%` : '—'}
-          sub={perf && perf.total_gain !== undefined ? `$${perf.total_gain.toFixed(2)} total` : perf ? `$${perf.total_pnl.toFixed(2)}` : ''}
-          color={perf && perf.roi >= 0 ? 'var(--success)' : 'var(--danger)'}
         />
         <StatCard
           testId="system-loops-stat"
