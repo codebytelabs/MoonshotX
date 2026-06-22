@@ -4,6 +4,7 @@ import math
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 from motor.motor_asyncio import AsyncIOMotorDatabase
+from trading.reversal import REVERSAL_MAX_POSITIONS
 
 logger = logging.getLogger("moonshotx.risk")
 
@@ -72,7 +73,7 @@ class RiskManager:
 
     # ── Dynamic limits ────────────────────────────────────────────────────
 
-    def max_positions(self, regime: str, portfolio_value: float = 0) -> int:
+    def max_positions(self, regime: str, portfolio_value: float = 0, reversal_day: bool = False) -> int:
         """Portfolio-scaled max positions: log-scaled base × regime multiplier.
 
         Larger portfolios get more positions for diversification:
@@ -85,20 +86,32 @@ class RiskManager:
         regime_mult = p.get("regime_pos_mult", 0.5)
         if regime_mult == 0.0 or p["size_mult"] == 0.0:
             return 0
-        # Log-scaled base: grows sub-linearly with portfolio (doubling PV ≈ +4 slots)
         base = min(20, int(4 * math.log2(max(pv, 25_000) / 25_000) + 6))
         raw = max(1, int(base * regime_mult))
-        return max(p["min_pos_floor"], min(raw, p["max_pos_cap"]))
+        cap = max(p["min_pos_floor"], min(raw, p["max_pos_cap"]))
+        if reversal_day and regime in ("choppy", "fear", "neutral"):
+            cap = min(REVERSAL_MAX_POSITIONS, cap + 1)
+        return max(p["min_pos_floor"], cap)
 
     def max_daily_trades(self, regime: str) -> int:
         p = _get_profile(regime)
         return max(5, int(BASE_CONFIG["base_daily_trades"] * p["daily_trade_mult"]))
 
-    def candidates_to_scan(self, regime: str, portfolio_value: float = 0) -> int:
+    def candidates_to_scan(self, regime: str, portfolio_value: float = 0, reversal_day: bool = False) -> int:
         """How many candidates the scanner should evaluate per cycle."""
         p = _get_profile(regime)
-        max_pos = self.max_positions(regime, portfolio_value)
-        return max(5, int(max_pos * p["scan_mult"]))
+        max_pos = self.max_positions(regime, portfolio_value, reversal_day=reversal_day)
+        mult = p["scan_mult"] + (0.5 if reversal_day else 0.0)
+        return max(5, int(max_pos * mult))
+
+    def can_add_position(
+        self, regime: str, open_count: int, portfolio_value: float = 0, reversal_day: bool = False,
+    ) -> bool:
+        return open_count < self.max_positions(regime, portfolio_value, reversal_day=reversal_day)
+
+    def max_new_per_loop(self, regime: str, reversal_day: bool = False) -> int:
+        """Max new entries allowed per single loop cycle."""
+        return _get_profile(regime).get("max_new_per_loop", 2)
 
     # ── Trade gates ───────────────────────────────────────────────────────
 
@@ -191,13 +204,6 @@ class RiskManager:
         shares = int(position_value / entry_price)
         logger.info(f"Short size: conv={confidence:.2f} short_mult={short_mult}x → ${position_value:,.0f} = {shares} shares @ ${entry_price:.2f} (stop=${stop_price:.2f})")
         return max(1, shares)
-
-    def can_add_position(self, regime: str, open_count: int, portfolio_value: float = 0) -> bool:
-        return open_count < self.max_positions(regime, portfolio_value)
-
-    def max_new_per_loop(self, regime: str) -> int:
-        """Max new entries allowed per single loop cycle."""
-        return _get_profile(regime).get("max_new_per_loop", 2)
 
     # ── Position sizing (portfolio-scaled) ────────────────────────────────
 

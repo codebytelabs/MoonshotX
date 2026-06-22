@@ -114,7 +114,7 @@ cmd_deploy() {
   cyan "1/4  Syncing code via rsync..."
   SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
   REPO_ROOT="$(dirname "$SCRIPT_DIR")"
-  rsync -avz --exclude '.git' --exclude 'node_modules' --exclude 'venv' --exclude 'backend/venv' --exclude '.env' --exclude '.env.moomoo' --exclude '__pycache__' -e "ssh -i $SSH_KEY -o StrictHostKeyChecking=no" "$REPO_ROOT/" "$VM_USER@$VM_IP:$BOT_DIR/"
+  rsync -avz --exclude '.git' --exclude 'node_modules' --exclude 'venv' --exclude 'backend/venv' --exclude '.env' --exclude '.env.moomoo' --exclude '__pycache__' --exclude 'PERFORMANCE_LOG.md' -e "ssh -i $SSH_KEY -o StrictHostKeyChecking=no" "$REPO_ROOT/" "$VM_USER@$VM_IP:$BOT_DIR/"
 
   cyan "2/4  Install Python deps..."
   remote "cd $BOT_DIR/backend && python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt -q 2>&1 | tail -5"

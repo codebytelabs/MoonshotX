@@ -20,6 +20,32 @@ import yfinance as yf
 
 logger = logging.getLogger("moonshotx.morning_brief")
 
+
+def normalize_pick_tickers(picks: list | None) -> list[str]:
+    """Normalize brief pick entries to uppercase ticker strings.
+
+    Accepts plain strings or dicts with ``ticker`` or ``symbol`` keys.
+    """
+    if not picks:
+        return []
+    tickers: list[str] = []
+    for item in picks:
+        if isinstance(item, str):
+            ticker = item.strip()
+        elif isinstance(item, dict):
+            ticker = (item.get("ticker") or item.get("symbol") or "").strip()
+        else:
+            continue
+        if ticker:
+            tickers.append(ticker.upper())
+    return tickers
+
+
+def picks_to_set(picks: list | None) -> set[str]:
+    """Normalize a brief pick list to a set of uppercase ticker strings."""
+    return set(normalize_pick_tickers(picks))
+
+
 # ── Symbols to track overnight ────────────────────────────────────────────────
 US_FUTURES = {
     "ES=F":  "S&P 500 futures",
@@ -79,7 +105,7 @@ def _fetch_news(symbols: list[str]) -> list[str]:
     return result[:20]   # cap total headlines
 
 
-async def gather_overnight_intel(alpaca) -> dict:
+async def gather_overnight_intel(data_broker) -> dict:
     """Fetch all overnight data concurrently. Returns structured intel dict."""
     all_symbols = {**US_FUTURES, **INTL_INDICES, **MACRO_INDICATORS}
 
@@ -88,7 +114,7 @@ async def gather_overnight_intel(alpaca) -> dict:
         asyncio.to_thread(_fetch_price, sym) for sym in all_symbols
     ]
     news_task   = asyncio.to_thread(_fetch_news, NEWS_TICKERS)
-    movers_task = alpaca.get_top_movers(top=20)
+    movers_task = data_broker.get_top_movers(top=20)
 
     results, headlines, top_movers = await asyncio.gather(
         asyncio.gather(*price_tasks),
@@ -194,7 +220,7 @@ Analyze everything above and respond ONLY with this JSON (no other text):
 
 
 async def run_morning_brief(
-    alpaca,
+    data_broker,
     swarm_engine,
     preset_loader,
     regime_data: dict,
@@ -206,7 +232,7 @@ async def run_morning_brief(
     """
     logger.info("[MORNING BRIEF] Gathering overnight intel...")
     try:
-        intel = await gather_overnight_intel(alpaca)
+        intel = await gather_overnight_intel(data_broker)
     except Exception as e:
         logger.error(f"[MORNING BRIEF] Data gather failed: {e}")
         return {}
@@ -297,7 +323,7 @@ async def run_morning_brief(
     summary = brief.get("brief_summary", "")
     themes  = brief.get("key_themes", [])
     hot     = brief.get("hot_sectors", [])
-    picks   = [p.get("symbol") for p in brief.get("top_picks", [])]
+    picks   = normalize_pick_tickers(brief.get("top_picks", []))
 
     logger.info(f"[MORNING BRIEF] ═══════════════════════════════════════")
     logger.info(f"[MORNING BRIEF] Stance={stance}  Regime={regime}")

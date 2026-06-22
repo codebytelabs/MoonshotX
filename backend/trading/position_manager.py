@@ -64,35 +64,47 @@ REGIME_EXIT_JUMP = 3             # close positions if regime jumps >= 3 severity
 
 # Re-entry cooldown: don't re-buy a stock we just dumped for losing money
 REENTRY_COOLDOWN_MIN = 120  # 2-hour cooldown after a loss exit
+QUICK_REVERSAL_COOLDOWN_EOD = True  # block same ticker rest-of-day after quick_reversal
 LOSS_EXIT_REASONS = ("max_loss", "quick_reversal", "momentum_fade")
 
 
 class PositionManager:
     """Manages open positions: trailing stops, partial exits, stale detection."""
 
-    def __init__(self, alpaca, db, broadcast_fn):
-        self.alpaca = alpaca
+    def __init__(self, broker, db, broadcast_fn):
+        self.broker = broker
         self.db = db
         self.broadcast = broadcast_fn
         # In-memory tracking: {symbol: {high_watermark, entry_price, entry_time, partials_taken, entry_regime, trailing_active, stop_order_id}}
         self._tracking: Dict[str, dict] = {}
-        # Cooldown tracking: {symbol: datetime} — persisted to DB so restarts don't wipe them
-        self._cooldowns: Dict[str, datetime] = {}
+        # Cooldown expiry per symbol — persisted to DB so restarts don't wipe them
+        self._cooldown_expires: Dict[str, datetime] = {}
+
+    @staticmethod
+    def _market_close_utc() -> datetime:
+        """US market close (16:00 ET) as UTC datetime for today."""
+        try:
+            from zoneinfo import ZoneInfo
+            et = ZoneInfo("America/New_York")
+        except ImportError:
+            et = timezone(timedelta(hours=-4))
+        now_et = datetime.now(et)
+        close_et = now_et.replace(hour=16, minute=0, second=0, microsecond=0)
+        return close_et.astimezone(timezone.utc)
 
     async def load_cooldowns(self):
         """Load active cooldowns from DB on startup (survives process restarts)."""
         now = datetime.now(timezone.utc)
-        cutoff = now.timestamp() - (REENTRY_COOLDOWN_MIN * 60)
         docs = await self.db.cooldowns.find(
             {"expires_at": {"$gt": now.isoformat()}}, {"_id": 0}
         ).to_list(500)
         loaded = 0
         for doc in docs:
             sym = doc.get("symbol")
-            ts_str = doc.get("closed_at")
-            if sym and ts_str:
+            exp_str = doc.get("expires_at")
+            if sym and exp_str:
                 try:
-                    self._cooldowns[sym] = datetime.fromisoformat(ts_str)
+                    self._cooldown_expires[sym] = datetime.fromisoformat(exp_str)
                     loaded += 1
                 except Exception:
                     pass
@@ -101,19 +113,19 @@ class PositionManager:
 
     def is_in_cooldown(self, symbol: str) -> tuple[bool, str]:
         """Check if a ticker is in re-entry cooldown after a losing exit."""
-        if symbol not in self._cooldowns:
+        if symbol not in self._cooldown_expires:
             return False, ""
-        closed_at = self._cooldowns[symbol]
-        elapsed_min = (datetime.now(timezone.utc) - closed_at).total_seconds() / 60
-        if elapsed_min < REENTRY_COOLDOWN_MIN:
-            remaining = int(REENTRY_COOLDOWN_MIN - elapsed_min)
-            return True, f"cooldown: {remaining}min remaining (closed for loss at {closed_at.strftime('%H:%M')})"
-        del self._cooldowns[symbol]
+        expires = self._cooldown_expires[symbol]
+        now = datetime.now(timezone.utc)
+        if now < expires:
+            remaining = int((expires - now).total_seconds() / 60)
+            return True, f"cooldown: {remaining}min remaining"
+        del self._cooldown_expires[symbol]
         return False, ""
 
     async def manage_positions(self, regime: str):
         """Run every loop cycle — manage all open positions."""
-        positions = await self.alpaca.get_positions()
+        positions = await self.broker.get_positions()
         if not positions:
             return
 
@@ -179,14 +191,14 @@ class PositionManager:
             # ── 0. Hard stop (regime-adaptive max loss) ──────────────
             if pnl_pct <= -regime_max_loss:
                 logger.warning(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: MAX LOSS hit ({pnl_pct*100:.1f}% <= -{regime_max_loss*100:.1f}% for {regime}) — closing")
-                await self._close_full_position(symbol, qty, f"max_loss:{pnl_pct*100:.1f}%")
+                await self._close_full_position(symbol, qty, f"max_loss:{pnl_pct*100:.1f}%", unrealized_pnl)
                 actions_taken.append({"symbol": symbol, "action": "max_loss", "pnl_pct": round(pnl_pct * 100, 2)})
                 continue
 
             # ── 0b. Quick reversal exit (thesis-is-wrong) ─────────────
             if hold_min <= QUICK_REVERSAL_WINDOW_MIN and pnl_pct <= -QUICK_REVERSAL_PCT:
                 logger.warning(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: QUICK REVERSAL ({pnl_pct*100:.1f}% in {hold_min:.0f}min) — thesis wrong, closing")
-                await self._close_full_position(symbol, qty, f"quick_reversal:{pnl_pct*100:.1f}%@{hold_min:.0f}min")
+                await self._close_full_position(symbol, qty, f"quick_reversal:{pnl_pct*100:.1f}%@{hold_min:.0f}min", unrealized_pnl)
                 actions_taken.append({"symbol": symbol, "action": "quick_reversal", "pnl_pct": round(pnl_pct * 100, 2), "hold_min": round(hold_min)})
                 continue
 
@@ -195,7 +207,7 @@ class PositionManager:
                     and pnl_pct <= -MOMENTUM_FADE_LOSS_PCT
                     and watermark_reversion_pct >= MOMENTUM_FADE_HWM_DROP_PCT):
                 logger.warning(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: MOMENTUM FADE ({pnl_pct*100:.1f}%, wm_reversion={watermark_reversion_pct*100:.1f}%, held {hold_min:.0f}min) — closing")
-                await self._close_full_position(symbol, qty, f"momentum_fade:{pnl_pct*100:.1f}%")
+                await self._close_full_position(symbol, qty, f"momentum_fade:{pnl_pct*100:.1f}%", unrealized_pnl)
                 actions_taken.append({"symbol": symbol, "action": "momentum_fade", "pnl_pct": round(pnl_pct * 100, 2), "wm_reversion": round(watermark_reversion_pct * 100, 2)})
                 continue
 
@@ -204,7 +216,7 @@ class PositionManager:
                 action = self._check_regime_exit(symbol, regime, track, pnl_pct)
                 if action:
                     logger.info(f"[PM] {symbol}: regime exit — {action}")
-                    await self._close_full_position(symbol, qty, f"regime_exit:{action}")
+                    await self._close_full_position(symbol, qty, f"regime_exit:{action}", unrealized_pnl)
                     actions_taken.append({"symbol": symbol, "action": "regime_exit", "detail": action})
                     continue
 
@@ -228,7 +240,7 @@ class PositionManager:
             stale_action = self._check_stale(symbol, pnl_pct, track, regime_stale_hrs)
             if stale_action:
                 logger.info(f"[PM] {symbol}: stale position ({regime_stale_hrs}h in {regime}) — closing")
-                await self._close_full_position(symbol, qty, f"stale_exit:{regime}")
+                await self._close_full_position(symbol, qty, f"stale_exit:{regime}", unrealized_pnl)
                 actions_taken.append({"symbol": symbol, "action": "stale_exit", "pnl_pct": round(pnl_pct * 100, 2)})
                 continue
 
@@ -277,7 +289,7 @@ class PositionManager:
         if not track["trailing_active"]:
             track["trailing_active"] = True
             await self._cancel_existing_stops(symbol)
-            order = await self.alpaca.submit_stop_order(symbol, qty, trail_stop, side=stop_side)
+            order = await self.broker.submit_stop_order(symbol, qty, trail_stop, side=stop_side)
             if order.get("id"):
                 track["stop_order_id"] = order["id"]
                 logger.info(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: trailing stop activated @ ${trail_stop:.2f} ({wm_label}, entry=${entry_price:.2f})")
@@ -285,8 +297,8 @@ class PositionManager:
         else:
             existing_stop_id = track.get("stop_order_id")
             if existing_stop_id:
-                await self.alpaca.cancel_order(existing_stop_id)
-                order = await self.alpaca.submit_stop_order(symbol, qty, trail_stop, side=stop_side)
+                await self.broker.cancel_order(existing_stop_id)
+                order = await self.broker.submit_stop_order(symbol, qty, trail_stop, side=stop_side)
                 if order.get("id"):
                     track["stop_order_id"] = order["id"]
                     logger.info(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: trailing stop updated @ ${trail_stop:.2f} ({wm_label})")
@@ -309,7 +321,7 @@ class PositionManager:
             stop_side = "sell"
 
         await self._cancel_existing_stops(symbol)
-        order = await self.alpaca.submit_stop_order(symbol, qty, be_price, side=stop_side)
+        order = await self.broker.submit_stop_order(symbol, qty, be_price, side=stop_side)
         if order.get("id"):
             track["breakeven_set"] = True
             track["stop_order_id"] = order["id"]
@@ -340,12 +352,12 @@ class PositionManager:
             # Cancel any active stop before partial close to avoid Alpaca conflicts
             existing_stop_id = track.get("stop_order_id")
             if existing_stop_id:
-                await self.alpaca.cancel_order(existing_stop_id)
+                await self.broker.cancel_order(existing_stop_id)
                 track["stop_order_id"] = None
 
             # For shorts: buy-to-cover. For longs: sell.
             close_side = "buy" if is_short else "sell"
-            order = await self.alpaca.partial_close(symbol, cover_qty, side=close_side)
+            order = await self.broker.partial_close(symbol, cover_qty, side=close_side)
             taken.append(level)  # mark taken regardless — avoid retry spam on 403
             if order.get("id"):
                 if is_short:
@@ -361,12 +373,12 @@ class PositionManager:
                         lwm = track["low_watermark"]
                         new_stop = round(lwm * (1 + TRAIL_DISTANCE_PCT), 2)
                         new_stop = min(new_stop, round(entry_price * (1 - BREAKEVEN_BUFFER_PCT), 2))
-                        new_order = await self.alpaca.submit_stop_order(symbol, remaining, new_stop, side="buy")
+                        new_order = await self.broker.submit_stop_order(symbol, remaining, new_stop, side="buy")
                     else:
                         hwm = track["high_watermark"]
                         new_stop = round(hwm * (1 - TRAIL_DISTANCE_PCT), 2)
                         new_stop = max(new_stop, round(entry_price * (1 + BREAKEVEN_BUFFER_PCT), 2))
-                        new_order = await self.alpaca.submit_stop_order(symbol, remaining, new_stop)
+                        new_order = await self.broker.submit_stop_order(symbol, remaining, new_stop)
                     if new_order.get("id"):
                         track["stop_order_id"] = new_order["id"]
                 return {
@@ -387,19 +399,24 @@ class PositionManager:
             return True
         return False
 
-    async def _close_full_position(self, symbol: str, qty: int, reason: str):
+    async def _close_full_position(self, symbol: str, qty: int, reason: str, unrealized_pnl: float = 0.0):
         """Close entire position and cleanup."""
         await self._cancel_existing_stops(symbol)
-        await self.alpaca.close_position(symbol)
+        await self.broker.close_position(symbol)
         logger.info(f"[PM] {symbol}: full close — reason={reason}")
 
         # Record cooldown for loss exits — prevent immediate re-entry
         if any(lr in reason for lr in LOSS_EXIT_REASONS):
             now = datetime.now(timezone.utc)
-            self._cooldowns[symbol] = now
-            expires = datetime.fromtimestamp(
-                now.timestamp() + REENTRY_COOLDOWN_MIN * 60, tz=timezone.utc
-            )
+            if "quick_reversal" in reason and QUICK_REVERSAL_COOLDOWN_EOD:
+                expires = self._market_close_utc()
+                if expires <= now:
+                    expires = now + timedelta(minutes=REENTRY_COOLDOWN_MIN)
+                cooldown_label = "until market close"
+            else:
+                expires = now + timedelta(minutes=REENTRY_COOLDOWN_MIN)
+                cooldown_label = f"{REENTRY_COOLDOWN_MIN}min"
+            self._cooldown_expires[symbol] = expires
             await self.db.cooldowns.update_one(
                 {"symbol": symbol},
                 {"$set": {
@@ -410,7 +427,7 @@ class PositionManager:
                 }},
                 upsert=True,
             )
-            logger.info(f"[PM] {symbol}: cooldown set for {REENTRY_COOLDOWN_MIN}min (reason={reason}, persisted to DB)")
+            logger.info(f"[PM] {symbol}: cooldown set {cooldown_label} (reason={reason}, persisted to DB)")
 
         await self.db.positions.update_one(
             {"ticker": symbol, "status": "open"},
@@ -418,13 +435,14 @@ class PositionManager:
                 "status": "closed",
                 "close_reason": reason,
                 "closed_at": datetime.now(timezone.utc).isoformat(),
+                "realized_pnl": round(unrealized_pnl, 2),
             }},
         )
 
     async def _cancel_existing_stops(self, symbol: str):
         """Cancel all open stop/stop_limit orders for a symbol."""
-        orders = await self.alpaca.get_orders_for_symbol(symbol)
+        orders = await self.broker.get_orders_for_symbol(symbol)
         for order in orders:
             otype = order.get("type", "")
             if otype in ("stop", "stop_limit"):
-                await self.alpaca.cancel_order(order["id"])
+                await self.broker.cancel_order(order["id"])

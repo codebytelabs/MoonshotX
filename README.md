@@ -153,8 +153,8 @@ Max positions scale with **both** portfolio size and regime (log₂-scaled base 
 |-------|-----------|
 | **Backend** | Python 3.11+, FastAPI, uvicorn, asyncio |
 | **Database** | MongoDB (Motor async driver) |
-| **Broker** | Alpaca Markets (paper + live) |
-| **Market Data** | Alpaca Data API, yfinance |
+| **Broker** | IBKR (via ib_insync) or Alpaca Markets for Execution |
+| **Market Data** | Alpaca Data API (primary), yfinance |
 | **LLM** | OpenRouter → Gemini Flash (quick) + Claude Haiku (deep) |
 | **Frontend** | React 18, Recharts, Lucide icons, WebSocket |
 | **Risk** | Custom regime-aware position sizing and stop logic |
@@ -200,6 +200,7 @@ MoonshotX/
 ├── CHANGELOG.md                   # Version history + all changes
 ├── restart_all.sh                 # Kill + restart backend + frontend
 ├── start_backend.sh
+├── start_ibkr.sh                  # Start secondary instance on IBKR
 └── start_frontend.sh
 ```
 
@@ -269,7 +270,8 @@ REACT_APP_BACKEND_URL=http://localhost:8001
 ./restart_all.sh
 
 # Or individually:
-./start_backend.sh    # FastAPI on :8001
+./start_backend.sh    # FastAPI on :8001 (Alpaca setup)
+./start_ibkr.sh       # FastAPI on :8002 (IBKR Hybrid setup)
 ./start_frontend.sh   # React on :3000
 ```
 
@@ -471,6 +473,29 @@ Optional overnight macro ETF rotation (disabled by default, enable via `ENABLE_S
 - Auto-rebalance on regime change or monthly timer
 
 See **[INTEGRATION_PROPOSAL.md](INTEGRATION_PROPOSAL.md)** for full architecture comparison and rollout plan.
+
+---
+
+## Market Data Feeds & Subscriptions (IBKR vs Alpaca vs Alternatives)
+
+When deploying to IBKR (like our VM4 instance for the Singapore account), **Market Data** is a critical consideration. IBKR's paper trading accounts receive delayed/limited data without active paid subscriptions. To avoid high costs during testing, MoonshotX uses a **Hybrid Architecture**: Alpaca fetches real-time data, and IBKR executes the trades. 
+
+If you decide to go fully live with IBKR and want native data, here is the full picture:
+
+| Data Source | Type | Cost (Monthly) | Pros | Cons / Incompatibilities |
+|-------------|------|----------------|------|--------------------------|
+| **Alpaca (Free Tier)** | IEX (1 exchange) | $0 | Completely free, easy REST API. | Fragmented volume. Does not reflect the full National Best Bid and Offer (NBBO) market depth. |
+| **Alpaca (Paid Tier)** | SIP (All US exchanges) | $99 | Full SIP data (all 16 exchanges). | Requires separate Alpaca subscription. |
+| **IBKR (Free Paper)**| Delayed/Sampled | $0 | - | **Unusable for live day-trading.** Data is delayed by 10-15 mins or sampled. |
+| **IBKR (Live Paid)** | US Equities Pro | ~$10 - $25* | Ultimate source of truth, lowest latency, direct routing. | Costs money. (Requires subscriptions like *US Equity and Options Add-On Bundle* or *Network A/B/C*). Requires a funded live account to activate. |
+| **CCXT (Crypto)** | REST / WS | $0 | Good for crypto. | **Incompatible.** CCXT is only for cryptocurrency exchanges (Binance, Coinbase). It does not support US Equities (SPY, QQQ, AAPL). |
+| **Yahoo Finance (yfinance)** | REST | $0 | Good for EOD / daily historicals. | Too slow/rate-limited for 1-minute intraday live trading loops. |
+
+*\*IBKR often waives data fees if you generate enough monthly commissions (typically >$30/mo in commissions).*
+
+### Conclusion
+1. **For Paper Trading / Testing:** Stick to the current **Hybrid setup**. Use the free Alpaca data feed to generate signals and execute orders on IBKR paper. You lose nothing and pay nothing.
+2. **For Live Trading (Ultimate Setup):** Subscribe to the **US Securities Snapshot and Futures Value Bundle** (and optionally the direct Network A/B/C feeds) on your live IBKR Singapore account. You can then drop Alpaca entirely and use IBKR as the single source of truth for both data and execution.
 
 ---
 

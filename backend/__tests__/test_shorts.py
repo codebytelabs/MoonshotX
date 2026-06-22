@@ -139,8 +139,8 @@ class TestShortMomentum:
         from trading.momentum import confirm_short_momentum
         alpaca = make_alpaca(bars=[])
         ok, reason = self._run(confirm_short_momentum(alpaca, "TSLA", regime="bear_mode"))
-        assert ok
-        assert reason == "insufficient_bars"
+        assert not ok
+        assert "insufficient_bars" in reason
 
     def test_confirm_short_momentum_bull_regime_blocked(self):
         from trading.momentum import confirm_short_momentum

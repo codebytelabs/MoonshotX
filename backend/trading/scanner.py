@@ -36,7 +36,7 @@ BROAD_WATCHLIST = [
 ]
 
 # ── Quality filters for discovered tickers ────────────────────────────────────
-_MIN_PRICE = 5.0                 # skip penny stocks
+_MIN_PRICE = 10.0                # skip penny/microcap stocks (sub-$10 = high quick-reversal loss rate)
 _MIN_AVG_DOLLAR_VOL = 10_000_000 # $10M avg daily dollar volume minimum
 _MAX_MOM_5D = 1.00               # reject >100% 5d moves (pump-and-dump filter)
 _SKIP_SUFFIXES = ("W", "WS", "U", "R", "Z")  # warrants, units, rights
@@ -204,8 +204,8 @@ class UniverseScanner:
     Then merges with the seed universe for the active scanning pool.
     """
 
-    def __init__(self, alpaca_client=None):
-        self._alpaca = alpaca_client
+    def __init__(self, data_broker=None):
+        self.data_broker = data_broker
         self._dynamic_universe: List[str] = list(SEED_UNIVERSE)
         self._last_discovery: Optional[datetime] = None
         self._discovery_stats: Dict = {}
@@ -224,11 +224,11 @@ class UniverseScanner:
         # ── Source 1: Alpaca screener (real-time most-active + top movers) ─
         alpaca_actives = []
         alpaca_movers = []
-        if self._alpaca:
+        if self.data_broker:
             try:
                 raw_actives, raw_movers = await asyncio.gather(
-                    self._alpaca.get_most_active(top=50),
-                    self._alpaca.get_top_movers(top=50),
+                    self.data_broker.get_most_active(top=50),
+                    self.data_broker.get_top_movers(top=50),
                 )
                 alpaca_actives = [s for s in raw_actives if _is_tradeable_ticker(s)]
                 alpaca_movers = [s for s in raw_movers if _is_tradeable_ticker(s)]

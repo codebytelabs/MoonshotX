@@ -85,6 +85,26 @@ def _ensure_log_file():
         logger.info(f"[MARKET_COMPARE] Created {_LOG_FILE}")
 
 
+def _trading_date_str() -> str:
+    """US/Eastern trading session date (YYYY-MM-DD)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    except ImportError:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _date_already_logged(today_str: str) -> bool:
+    """Return True if today's row already exists in PERFORMANCE_LOG.md."""
+    if not _LOG_FILE.exists():
+        return False
+    try:
+        content = _LOG_FILE.read_text()
+        return f"| {today_str} |" in content
+    except OSError:
+        return False
+
+
 async def log_daily_comparison(
     start_equity: float,
     end_equity: float,
@@ -102,7 +122,20 @@ async def log_daily_comparison(
     Returns:
         dict with all return values for broadcasting/DB storage.
     """
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today_str = _trading_date_str()
+    if _date_already_logged(today_str):
+        logger.info(f"[MARKET_COMPARE] Skipping — {today_str} already logged")
+        return {
+            "date": today_str,
+            "portfolio_return_pct": _calc_portfolio_return(start_equity, end_equity),
+            "start_equity": start_equity,
+            "end_equity": end_equity,
+            "regime": regime,
+            "index_returns": {},
+            "notes": "duplicate_skip",
+            "logged_at": datetime.now(timezone.utc).isoformat(),
+        }
+
     logger.info(f"[MARKET_COMPARE] Generating daily comparison for {today_str}")
 
     # Fetch index returns in a thread to avoid blocking

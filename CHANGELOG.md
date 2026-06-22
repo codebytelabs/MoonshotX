@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.5.0] — 2026-06-03
+
+### Added
+- **IBKR Hybrid Integration** — Added support for Interactive Brokers (IBKR) for execution while continuing to use Alpaca for market data. This hybrid approach circumvents IBKR's expensive and delayed paper trading data limitations.
+- **Data/Execution Broker split** — Refactored the core system (`TradingLoop`, `position_manager`, etc.) to inject distinct `broker` (execution) and `data_broker` components, enabling mix-and-match broker configurations.
+- `start_ibkr.sh` — A new startup script that configures `BROKER=ibkr` for secondary IBKR paper-trading instances (e.g. on VM4).
+
+---
+
 ## [0.4.1] — 2026-03-27
 
 ### Changed
