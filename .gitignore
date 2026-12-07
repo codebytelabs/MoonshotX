@@ -105,3 +105,6 @@ backend/generate_report_data.py
 backend/local_wins.py
 backend/remote_wins.py
 backend/test_api.py
+
+# Local VM disaster-recovery backups (contains DB dumps & .env)
+backups/

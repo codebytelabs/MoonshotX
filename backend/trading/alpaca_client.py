@@ -1,6 +1,7 @@
 """Alpaca Markets REST API client (paper trading)."""
 import asyncio
 import logging
+import os
 import requests
 from typing import Optional, Dict, Any
 
@@ -8,8 +9,9 @@ logger = logging.getLogger("moonshotx.alpaca")
 
 
 class AlpacaClient:
-    def __init__(self, api_key: str, secret_key: str, base_url: str = "https://paper-api.alpaca.markets"):
+    def __init__(self, api_key: str, secret_key: str, base_url: str = "https://paper-api.alpaca.markets", data_feed: Optional[str] = None):
         self.base_url = base_url.rstrip("/")
+        self.data_feed = (data_feed or os.environ.get("ALPACA_DATA_FEED", "iex")).strip().lower() or "iex"
         self.session = requests.Session()
         self.session.headers.update({
             "APCA-API-KEY-ID": api_key,
@@ -258,7 +260,7 @@ class AlpacaClient:
     async def get_snapshot(self, symbol: str) -> dict:
         """Get real-time snapshot: latest trade, quote, minute bar, daily bar."""
         try:
-            return await asyncio.to_thread(self._data_get, f"/v2/stocks/{symbol}/snapshot")
+            return await asyncio.to_thread(self._data_get, f"/v2/stocks/{symbol}/snapshot?feed={self.data_feed}")
         except Exception as e:
             logger.warning(f"get_snapshot {symbol} error: {e}")
             return {}
@@ -268,7 +270,7 @@ class AlpacaClient:
         try:
             data = await asyncio.to_thread(
                 self._data_get,
-                f"/v2/stocks/{symbol}/bars?timeframe={timeframe}&limit={limit}",
+                f"/v2/stocks/{symbol}/bars?timeframe={timeframe}&limit={limit}&feed={self.data_feed}",
             )
             return data.get("bars", [])
         except Exception as e:
@@ -282,7 +284,7 @@ class AlpacaClient:
             # URL encode start and end if necessary, but Alpaca usually takes ISO standard formats
             data = await asyncio.to_thread(
                 self._data_get,
-                f"/v2/stocks/bars?symbols={syms}&timeframe={timeframe}&start={start}&end={end}&limit=10000"
+                f"/v2/stocks/bars?symbols={syms}&timeframe={timeframe}&start={start}&end={end}&limit=10000&feed={self.data_feed}"
             )
             return data.get("bars", {})
         except Exception as e:
