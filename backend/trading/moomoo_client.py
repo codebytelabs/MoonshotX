@@ -5,7 +5,7 @@ from typing import Optional, Dict, Any, List
 
 # The user must have moomoo-api installed
 try:
-    from moomoo import (
+    from futu import (
         OpenQuoteContext, 
         OpenSecTradeContext, 
         TrdEnv, 
@@ -37,7 +37,9 @@ class MoomooClient:
         if not self.quote_ctx:
             self.quote_ctx = OpenQuoteContext(host=self.host, port=self.port)
         if not self.trd_ctx:
-            self.trd_ctx = OpenSecTradeContext(filter_trdmarket=TrdMarket.US, host=self.host, port=self.port, security_firm=None)
+            # Need to import SecurityFirm here since it wasn't imported at top
+            from futu import SecurityFirm
+            self.trd_ctx = OpenSecTradeContext(filter_trdmarket=TrdMarket.US, host=self.host, port=self.port, security_firm=SecurityFirm.FUTUSG)
 
     def __del__(self):
         """Close contexts on garbage collection."""
@@ -234,3 +236,7 @@ class MoomooClient:
             return False
         except Exception as e:
             return False
+
+    async def get_top_movers(self, top: int = 50) -> list[str]:
+        """Placeholder for top movers."""
+        return ["NVDA", "TSLA", "AMD", "PLTR", "SOFI"]

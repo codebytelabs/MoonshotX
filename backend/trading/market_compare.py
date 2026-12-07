@@ -16,7 +16,17 @@ logger = logging.getLogger("moonshotx.market_compare")
 
 # Project root — PERFORMANCE_LOG.md lives here
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-_LOG_FILE = _PROJECT_ROOT / "PERFORMANCE_LOG.md"
+
+
+def _resolve_log_file() -> Path:
+    """Resolve performance log path: explicit env > per-account > default."""
+    explicit = os.environ.get("PERFORMANCE_LOG_PATH")
+    if explicit:
+        return Path(explicit)
+    account_label = os.environ.get("ACCOUNT_LABEL")
+    if account_label:
+        return _PROJECT_ROOT / f"PERFORMANCE_LOG_{account_label}.md"
+    return _PROJECT_ROOT / "PERFORMANCE_LOG.md"
 
 # Indices + sector ETFs to compare against
 _BENCHMARKS = {
@@ -80,9 +90,11 @@ def _fmt_ret(val: Optional[float]) -> str:
 
 def _ensure_log_file():
     """Create the log file with header if it doesn't exist."""
-    if not _LOG_FILE.exists():
-        _LOG_FILE.write_text(_HEADER)
-        logger.info(f"[MARKET_COMPARE] Created {_LOG_FILE}")
+    log_file = _resolve_log_file()
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    if not log_file.exists():
+        log_file.write_text(_HEADER)
+        logger.info(f"[MARKET_COMPARE] Created {log_file}")
 
 
 def _trading_date_str() -> str:
@@ -96,10 +108,11 @@ def _trading_date_str() -> str:
 
 def _date_already_logged(today_str: str) -> bool:
     """Return True if today's row already exists in PERFORMANCE_LOG.md."""
-    if not _LOG_FILE.exists():
+    log_file = _resolve_log_file()
+    if not log_file.exists():
         return False
     try:
-        content = _LOG_FILE.read_text()
+        content = log_file.read_text()
         return f"| {today_str} |" in content
     except OSError:
         return False
@@ -157,7 +170,8 @@ async def log_daily_comparison(
 
     # Append to log file
     _ensure_log_file()
-    with open(_LOG_FILE, "a") as f:
+    log_file = _resolve_log_file()
+    with open(log_file, "a") as f:
         f.write(row + "\n")
 
     logger.info(f"[MARKET_COMPARE] Logged: MoonshotX={_fmt_ret(portfolio_ret)} vs SPY={_fmt_ret(index_returns.get('SPY'))} QQQ={_fmt_ret(index_returns.get('QQQ'))}")

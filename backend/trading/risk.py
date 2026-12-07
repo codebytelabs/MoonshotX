@@ -26,10 +26,10 @@ REGIME_PROFILES = {
     # choppy:  cautious shorts only, 1 position, very high conviction
     # bear:    main shorting regime, up to 4 positions
     # x-fear:  NO shorts — gaps, halts, liquidity collapses
-    "bull":         {"size_mult": 1.25, "target_pos_pct": 0.25, "regime_pos_mult": 1.00, "max_pos_cap": 8, "min_pos_floor": 8, "scan_mult": 2.0, "allow_longs": True,  "daily_trade_mult": 1.5, "max_new_per_loop": 3, "allow_shorts": False, "max_short_pos": 0, "short_conf": 1.0,  "short_size_mult": 0.0, "max_new_shorts_per_loop": 0},
-    "neutral":      {"size_mult": 1.00, "target_pos_pct": 0.20, "regime_pos_mult": 0.75, "max_pos_cap": 8, "min_pos_floor": 8, "scan_mult": 2.0, "allow_longs": True,  "daily_trade_mult": 1.2, "max_new_per_loop": 2, "allow_shorts": True,  "max_short_pos": 1, "short_conf": 0.80, "short_size_mult": 0.6, "max_new_shorts_per_loop": 1},
+    "bull":         {"size_mult": 1.35, "target_pos_pct": 0.25, "regime_pos_mult": 1.00, "max_pos_cap": 8, "min_pos_floor": 2, "scan_mult": 2.0, "allow_longs": True,  "daily_trade_mult": 1.5, "max_new_per_loop": 3, "allow_shorts": False, "max_short_pos": 0, "short_conf": 1.0,  "short_size_mult": 0.0, "max_new_shorts_per_loop": 0},
+    "neutral":      {"size_mult": 1.10, "target_pos_pct": 0.20, "regime_pos_mult": 0.75, "max_pos_cap": 8, "min_pos_floor": 2, "scan_mult": 2.0, "allow_longs": True,  "daily_trade_mult": 1.2, "max_new_per_loop": 2, "allow_shorts": True,  "max_short_pos": 1, "short_conf": 0.80, "short_size_mult": 0.6, "max_new_shorts_per_loop": 1},
     "fear":         {"size_mult": 0.70, "target_pos_pct": 0.15, "regime_pos_mult": 0.50, "max_pos_cap": 10, "min_pos_floor": 2, "scan_mult": 1.5, "allow_longs": True,  "daily_trade_mult": 0.8, "max_new_per_loop": 2, "allow_shorts": True,  "max_short_pos": 2, "short_conf": 0.78, "short_size_mult": 0.8, "max_new_shorts_per_loop": 1},
-    "choppy":       {"size_mult": 0.40, "target_pos_pct": 0.15, "regime_pos_mult": 0.40, "max_pos_cap": 8,  "min_pos_floor": 1, "scan_mult": 1.5, "allow_longs": True,  "daily_trade_mult": 0.6, "max_new_per_loop": 1, "allow_shorts": True,  "max_short_pos": 1, "short_conf": 0.85, "short_size_mult": 0.5, "max_new_shorts_per_loop": 1},
+    "choppy":       {"size_mult": 0.40, "target_pos_pct": 0.15, "regime_pos_mult": 0.40, "max_pos_cap": 8,  "min_pos_floor": 1, "scan_mult": 1.5, "allow_longs": True,  "daily_trade_mult": 0.6, "max_new_per_loop": 2, "allow_shorts": True,  "max_short_pos": 1, "short_conf": 0.85, "short_size_mult": 0.5, "max_new_shorts_per_loop": 1},
     "bear_mode":    {"size_mult": 0.30, "target_pos_pct": 0.20, "regime_pos_mult": 0.25, "max_pos_cap": 4,  "min_pos_floor": 0, "scan_mult": 1.0, "allow_longs": False, "daily_trade_mult": 0.5, "max_new_per_loop": 0, "allow_shorts": True,  "max_short_pos": 4, "short_conf": 0.75, "short_size_mult": 1.0, "max_new_shorts_per_loop": 2},
     "extreme_fear": {"size_mult": 0.00, "target_pos_pct": 1.00, "regime_pos_mult": 0.00, "max_pos_cap": 0,  "min_pos_floor": 0, "scan_mult": 0.0, "allow_longs": False, "daily_trade_mult": 0.0, "max_new_per_loop": 0, "allow_shorts": False, "max_short_pos": 0, "short_conf": 1.0,  "short_size_mult": 0.0, "max_new_shorts_per_loop": 0},
 }
@@ -39,12 +39,14 @@ BASE_CONFIG = {
     "max_daily_loss_pct": 0.03,        # 3% daily stop
     "max_drawdown_pct": 0.15,          # 15% total drawdown kill switch
     "base_daily_trades": 25,           # base trades/day (scaled by regime)
-    "risk_per_trade_pct": 0.025,       # 2.5% risk per trade (base)
+    "risk_per_trade_pct": 0.01,        # Phase1 rocket: 1% risk base
     "consecutive_loss_pause": 4,       # pause after N consecutive losses
     "pause_minutes": 20,               # pause duration
     "min_position_value": 100,         # never open a position smaller than this
     "bayesian_threshold": 0.45,
 }
+
+MAX_POSITION_PCT_CAP = 0.35  # no single long exceeds 35% of portfolio
 
 
 def _get_profile(regime: str) -> dict:
@@ -91,6 +93,11 @@ class RiskManager:
         cap = max(p["min_pos_floor"], min(raw, p["max_pos_cap"]))
         if reversal_day and regime in ("choppy", "fear", "neutral"):
             cap = min(REVERSAL_MAX_POSITIONS, cap + 1)
+        # Phase1 rocket: hard-cap concentration on small accounts
+        if pv < 25_000:
+            small_cap = {"bull": 3, "neutral": 3, "fear": 2, "choppy": 1}.get(regime)
+            if small_cap is not None:
+                cap = min(cap, small_cap)
         return max(p["min_pos_floor"], cap)
 
     def max_daily_trades(self, regime: str) -> int:
@@ -225,11 +232,11 @@ class RiskManager:
 
         # Conviction-tiered multiplier (primary sizing driver)
         if confidence >= 0.95:
-            conf_mult = 3.5    # Massive scaling for extreme conviction (leverage)
+            conf_mult = 2.2
         elif confidence >= 0.90:
-            conf_mult = 2.5
+            conf_mult = 1.8
         elif confidence >= 0.80:
-            conf_mult = 1.5
+            conf_mult = 1.4
         elif confidence >= 0.70:
             conf_mult = 1.0
         elif confidence >= 0.60:
@@ -237,6 +244,7 @@ class RiskManager:
         else:
             conf_mult = 0.3
 
+        # Phase1 rocket: 1% risk base
         risk_pct = BASE_CONFIG["risk_per_trade_pct"] * p["size_mult"] * conf_mult
         dollar_risk = portfolio_value * risk_pct
         stop_distance = abs(entry_price - stop_price) / entry_price
@@ -245,9 +253,12 @@ class RiskManager:
             stop_distance = 0.05   # floor at 5% if stop is suspiciously tight
 
         raw_value = dollar_risk / stop_distance
-        # Confidence lifts the position cap dramatically for high-conviction picks
-        max_pct = p["target_pos_pct"] * (1.0 + max(0, confidence - 0.7) * 3)  # Scales exponentially with confidence
-        max_value = portfolio_value * min(max_pct, 1.00)                  # absolute ceiling: 100% of portfolio (full margin usage per setup if confidence is 0.95+)
+        # Bull: allow full MAX_POSITION_PCT_CAP; others keep confidence-lifted target
+        if regime == "bull":
+            max_pct = MAX_POSITION_PCT_CAP
+        else:
+            max_pct = p["target_pos_pct"] * (1.0 + max(0, confidence - 0.7) * 1.5)
+        max_value = portfolio_value * min(max_pct, MAX_POSITION_PCT_CAP)
         position_value = min(raw_value, max_value)
 
         if position_value < BASE_CONFIG["min_position_value"]:

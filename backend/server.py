@@ -27,6 +27,8 @@ db = _client[os.environ["DB_NAME"]]
 # ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger("moonshotx.server")
+ACCOUNT_LABEL = os.environ.get("ACCOUNT_LABEL", "default")
+BRAIN_MODE = os.environ.get("BRAIN_MODE", "standalone").lower()
 
 # ── WebSocket Manager ─────────────────────────────────────────────────────────
 class ConnectionManager:
@@ -77,10 +79,11 @@ _risk_mgr = None
 _swarm_engine = None
 _bayesian_mgr = None
 _trading_loop = None
+_signal_bus = None
 
 
 def get_components():
-    global _execution_broker, _data_broker, _pipeline, _regime_mgr, _scanner, _risk_mgr, _swarm_engine, _bayesian_mgr, _trading_loop
+    global _execution_broker, _data_broker, _pipeline, _regime_mgr, _scanner, _risk_mgr, _swarm_engine, _bayesian_mgr, _trading_loop, _signal_bus
     if _data_broker is None:
         from trading.alpaca_client import AlpacaClient
         from agents.pipeline import AgentPipeline
@@ -134,7 +137,12 @@ def get_components():
         _chat = OpenRouterChatLLM(api_key=_active_llm_key, model="deepseek/deepseek-v4-flash")
         _registry = create_default_registry(_skill_loader, _memory)
         _swarm_engine = SwarmEngine(chat=_chat, registry=_registry, skill_loader=_skill_loader)
-        
+
+        _signal_bus = None
+        if BRAIN_MODE in ("leader", "consumer"):
+            from trading.signal_bus import SignalBus
+            _signal_bus = SignalBus(mongo_url=mongo_url)
+
         _trading_loop = TradingLoop(
             db=db,
             broker=_execution_broker,
@@ -146,6 +154,7 @@ def get_components():
             swarm_engine=_swarm_engine,
             bayesian_engine=_bayesian_mgr,
             broadcast_fn=lambda data: asyncio.create_task(manager.broadcast(data)),
+            signal_bus=_signal_bus,
         )
     return _execution_broker, _pipeline, _regime_mgr, _scanner, _risk_mgr, _trading_loop
 
@@ -156,7 +165,7 @@ def get_data_broker():
 
 
 # ── App ───────────────────────────────────────────────────────────────────────
-app = FastAPI(title="MoonshotX API", version="1.1")
+app = FastAPI(title="MoonshotX-Pulse API", version="2.0")
 api_router = APIRouter(prefix="/api")
 
 app.add_middleware(
@@ -177,6 +186,8 @@ class SystemStatus(BaseModel):
     daily_trades: int
     daily_pnl: float
     llm_cost_today: float
+    account: str = "default"
+    brain_mode: str = "standalone"
 
 class AnalyzeRequest(BaseModel):
     regime: Optional[str] = "neutral"
@@ -185,7 +196,14 @@ class AnalyzeRequest(BaseModel):
 
 @api_router.get("/")
 async def root():
-    return {"service": "MoonshotX", "version": "1.1", "status": "online"}
+    return {
+        "service": "MoonshotX-Pulse",
+        "version": "2.0",
+        "status": "online",
+        "account": ACCOUNT_LABEL,
+        "brain_mode": BRAIN_MODE,
+        "product": "intraday-automation",
+    }
 
 
 @api_router.get("/system/status", response_model=SystemStatus)
@@ -200,6 +218,8 @@ async def get_system_status():
         daily_trades=risk_mgr.daily_trades,
         daily_pnl=round(risk_mgr.daily_pnl, 2),
         llm_cost_today=round(pipeline.llm_cost_today, 4),
+        account=ACCOUNT_LABEL,
+        brain_mode=BRAIN_MODE,
     )
 
 
@@ -586,7 +606,13 @@ async def get_config():
 @api_router.get("/morning-brief")
 async def get_morning_brief():
     """Return the latest morning intelligence brief."""
-    doc = await db.morning_briefs.find_one({}, {"_id": 0}, sort=[("created_at", -1)])
+    doc = None
+    if BRAIN_MODE == "consumer":
+        get_components()
+        if _signal_bus:
+            doc = await _signal_bus.get_latest_morning_brief()
+    if not doc:
+        doc = await db.morning_briefs.find_one({}, {"_id": 0}, sort=[("created_at", -1)])
     if not doc:
         return {"available": False}
     return {
@@ -1060,8 +1086,15 @@ async def startup():
     _, _, _, _, _, trading_loop = get_components()
     state.is_running = True
     trading_task = asyncio.create_task(trading_loop.run(state))
-    logger.info("Startup: trading loop auto-started (will idle until market opens)")
-    await db.system_events.insert_one({"event": "AUTO_START", "ts": datetime.now(timezone.utc).isoformat()})
+    logger.info(
+        f"Startup: trading loop auto-started account={ACCOUNT_LABEL} "
+        f"db={os.environ.get('DB_NAME', '?')} (will idle until market opens)"
+    )
+    await db.system_events.insert_one({
+        "event": "AUTO_START",
+        "account": ACCOUNT_LABEL,
+        "ts": datetime.now(timezone.utc).isoformat(),
+    })
 
 
 @app.on_event("shutdown")

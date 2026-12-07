@@ -25,9 +25,10 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 logger = logging.getLogger("moonshotx.swing")
 
-ENABLE_SWING = os.environ.get("ENABLE_SWING_BOOK", "false").lower() == "true"
-MAX_SWING_PCT = float(os.environ.get("SWING_MAX_PORTFOLIO_PCT", "0.20"))  # 20% cap
-SWING_REBALANCE_DAYS = int(os.environ.get("SWING_REBALANCE_DAYS", "30"))
+# HedgeFund pivot: swing/core book ON by default (override with ENABLE_SWING_BOOK=false)
+ENABLE_SWING = os.environ.get("ENABLE_SWING_BOOK", "true").lower() == "true"
+MAX_SWING_PCT = float(os.environ.get("SWING_MAX_PORTFOLIO_PCT", "0.95"))  # core book budget
+SWING_REBALANCE_DAYS = int(os.environ.get("SWING_REBALANCE_DAYS", "7"))  # weekly fund cadence
 
 # ── Regime-based ETF allocation weights ──────────────────────────────────────
 # Each regime maps to target weights for a basket of macro ETFs.

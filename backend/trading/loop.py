@@ -2,7 +2,7 @@
 import asyncio
 import logging
 import os
-from datetime import datetime, timezone, date
+from datetime import datetime, timezone, date, timedelta
 from trading.position_manager import PositionManager
 from trading.correlation import can_add_to_sector, get_concentration_summary
 from trading.earnings import is_in_blackout
@@ -12,6 +12,7 @@ from trading.market_compare import log_daily_comparison
 from trading.reversal import update_reversal_state, REVERSAL_MAX_DAILY_ENTRIES, MIN_REVERSAL_CONVICTION
 from trading.scanner import BROAD_WATCHLIST
 from trading.chiron import run_chiron
+from trading.strategies.mechanical import find_mechanical_signal
 from swarm.preset_loader import PresetLoader
 
 logger = logging.getLogger("moonshotx.loop")
@@ -20,16 +21,31 @@ PRE_MARKET_WINDOW_MINS = 25   # minutes before open to run pre-market scan (incl
 PRE_MARKET_CANDIDATES = 10    # how many tickers to pre-analyze
 EOD_CLOSE_MINS = 15           # force-close all positions within 15 min of market close
 EOD_NO_ENTRY_MINS = 30        # block new entries within 30 min of market close
-ENTRY_SCAN_INTERVAL_MINS = 5  # only scan for new entries every 5 min (PM runs every 60s)
+ENTRY_SCAN_INTERVAL_MINS = 3  # Phase1 rocket: scan every 3 min (was 5)
 MIN_ENTRY_PRICE = 10.0          # final gate — sub-$10 movers have high quick-reversal loss rate
-SWAP_MIN_CONVICTION = 0.92      # high-grade swap only for exceptional picks
+SWAP_MIN_CONVICTION = 0.95      # high-grade swap only for exceptional picks
 SWAP_MIN_LOSS_PCT = -0.005      # only swap out positions down >= 0.5%
 SWAP_MIN_HOLD_MIN = 45          # position must be open 45+ min before swap candidate
-MIN_ENTRY_CONVICTION = 0.60     # minimum Swarm conviction for all long entries
+MIN_ENTRY_CONVICTION = 0.58     # Phase1 rocket: lower floor; mechanical setups carry own conf
+MECH_BAYESIAN_MIN = 0.55        # mechanical setups skip the 0.70 invent wall
+MECH_CHOPPY_CONV = 0.68         # choppy/fear: mechanical OK at setup conf (not 0.75 invent gate)
 
 
 class TradingLoop:
-    def __init__(self, db, broker, data_broker, pipeline, regime_manager, scanner, risk_manager, swarm_engine, bayesian_engine, broadcast_fn):
+    def __init__(
+        self,
+        db,
+        broker,
+        data_broker,
+        pipeline,
+        regime_manager,
+        scanner,
+        risk_manager,
+        swarm_engine,
+        bayesian_engine,
+        broadcast_fn,
+        signal_bus=None,
+    ):
         self.db = db
         self.broker = broker
         self.data_broker = data_broker
@@ -40,6 +56,9 @@ class TradingLoop:
         self.swarm = swarm_engine
         self.bayesian = bayesian_engine
         self.broadcast = broadcast_fn
+        self.signal_bus = signal_bus
+        self._brain_mode = os.environ.get("BRAIN_MODE", "standalone").lower()
+        self._account_id = os.environ.get("ACCOUNT_LABEL", "default")
         self.preset_loader = PresetLoader()
         self.position_mgr = PositionManager(broker, db, broadcast_fn)
         self.loop_count = 0
@@ -58,6 +77,7 @@ class TradingLoop:
         self._daily_entered_tickers: set = set()
         self._daily_entered_date: date = None
         self._reversal_entries_today: int = 0
+        self._overnight_review_date: date = None
 
     async def run(self, state):
         """Main loop — runs every 60s while state.is_running is True."""
@@ -73,11 +93,37 @@ class TradingLoop:
             await asyncio.sleep(60)
         logger.info("Trading loop stopped")
 
-    def _min_long_conviction(self, ticker: str) -> float:
-        """Minimum conviction for long entries — higher bar on reversal days."""
+    def _min_long_conviction(self, ticker: str, regime: str | None = None, mechanical: bool = False) -> float:
+        """Minimum conviction for long entries — regime-aware floors."""
+        if mechanical:
+            if regime in ("choppy", "fear"):
+                return MECH_CHOPPY_CONV
+            return MIN_ENTRY_CONVICTION
         if self._reversal_active:
             return max(MIN_ENTRY_CONVICTION, MIN_REVERSAL_CONVICTION)
+        if regime in ("choppy", "fear"):
+            return 0.68
+        if regime == "neutral":
+            return 0.62
+        if regime == "bull":
+            return MIN_ENTRY_CONVICTION
         return MIN_ENTRY_CONVICTION
+
+    def _passes_choppy_entry_gate(
+        self, ticker: str, conviction: float, regime: str, mechanical: bool = False,
+    ) -> bool:
+        """In choppy/fear: brief pick, high invent conv, or mechanical setup conf."""
+        if regime not in ("choppy", "fear"):
+            return True
+        in_picks = ticker in self._brief_top_picks
+        thresh = MECH_CHOPPY_CONV if mechanical else 0.75
+        if in_picks or conviction >= thresh:
+            return True
+        logger.info(
+            f"[ENTRY] Skipped {ticker}: choppy gate (conv={conviction:.2f}, "
+            f"brief_pick={in_picks}, mech={mechanical})"
+        )
+        return False
 
     def _reset_daily_entry_tracking(self, today: date):
         if self._daily_entered_date != today:
@@ -112,6 +158,11 @@ class TradingLoop:
             "regime": regime,
             **{k: v for k, v in regime_data.items() if k not in ("updated_at",)},
         })
+        if self._brain_mode == "leader" and self.signal_bus:
+            await self.signal_bus.publish_regime_snapshot({
+                "regime": regime,
+                **{k: v for k, v in regime_data.items() if k not in ("updated_at",)},
+            })
 
         # ── 3. Update account info ─────────────────────────────────────────
         account = await self.broker.get_account()
@@ -173,6 +224,16 @@ class TradingLoop:
             self._sod_equity = float(account.get("last_equity", portfolio_value))
             self._reset_daily_entry_tracking(today)
             logger.info(f"[SOD] Start-of-day equity captured: ${self._sod_equity:,.2f}")
+
+        # ── 5a-ii-b. Selective overnight carry review (first 35 min after open) ─
+        if self._overnight_review_date != today:
+            reviewed, review_actions = await self.position_mgr.review_overnight_carries(
+                self.data_broker, regime,
+            )
+            if review_actions:
+                await self._sync_positions()
+            if reviewed:
+                self._overnight_review_date = today
 
         # ── 5a-iii. Reversal-day detection (SPY bounce / regime upgrade) ─
         active_until = None
@@ -236,14 +297,18 @@ class TradingLoop:
 
         # ── 7b. Entry scan rate limiter: only scan every 5 min ────────────────
         now_utc = datetime.now(timezone.utc)
-        if self._last_scan_time is not None:
+        if self._brain_mode != "consumer" and self._last_scan_time is not None:
             mins_since_scan = (now_utc - self._last_scan_time).total_seconds() / 60
             if mins_since_scan < ENTRY_SCAN_INTERVAL_MINS:
                 logger.info(f"Entry scan skipped — {mins_since_scan:.1f}min since last scan (gate={ENTRY_SCAN_INTERVAL_MINS}min)")
                 return
 
         # ── 7b. Fire pre-market queue first (entries pre-approved before open) ──
-        if self._premarket_queue:
+        if self._brain_mode == "consumer" and self.signal_bus:
+            open_count, open_tickers = await self._fire_shared_premarket_signals(
+                regime, open_count, open_positions, portfolio_value, open_tickers,
+            )
+        elif self._premarket_queue:
             logger.info(f"[PRE-MARKET] Executing {len(self._premarket_queue)} pre-approved entries")
             fired = []
             for entry in list(self._premarket_queue):
@@ -272,16 +337,19 @@ class TradingLoop:
 
         # ── 8. Load today's morning brief avoid list (once per day) ──────
         today = datetime.now(timezone.utc).date()
-        if self._brief_avoid_date != today:
-            brief_doc = await self.db.morning_briefs.find_one({}, sort=[("created_at", -1)])
-            if brief_doc:
-                self._brief_avoid = picks_to_set(brief_doc.get("avoid_picks", []))
-                self._brief_top_picks = picks_to_set(brief_doc.get("top_picks", []))
-                self._brief_avoid_date = today
-                if self._brief_avoid:
-                    logger.info(f"[BRIEF] Avoid list loaded: {sorted(self._brief_avoid)}")
-                if self._brief_top_picks:
-                    logger.info(f"[BRIEF] Top picks loaded: {sorted(self._brief_top_picks)}")
+        await self._load_brief_lists(today)
+
+        # ── 8a. Consumer: execute shared signals (skip Swarm) ────────────
+        if self._brain_mode == "consumer":
+            if not self.signal_bus:
+                logger.warning("[CONSUMER] No signal_bus configured — skipping entry scan")
+                return
+            self._last_scan_time = datetime.now(timezone.utc)
+            open_count, open_tickers = await self._process_consumer_entry_signals(
+                regime, regime_data, open_count, open_positions, portfolio_value,
+                open_tickers, high_grade_mode,
+            )
+            return
 
         # ── 8b. Scan universe (dynamic count based on regime + portfolio) ─
         n_candidates = self.risk.candidates_to_scan(regime, portfolio_value, reversal_day=self._reversal_active)
@@ -296,8 +364,9 @@ class TradingLoop:
             logger.info(f"Risk block: {trade_reason}")
             return
 
-        # ── 9. Pre-filter candidates (NO LLM calls — fast local checks) ──
+        # ── 9. Pre-filter + mechanical setups (ORB/VWAP) then Swarm invent ──
         batch_payload = []
+        mechanical_results = []
         for ticker in candidates:
             if ticker in open_tickers:
                 continue
@@ -318,12 +387,65 @@ class TradingLoop:
             md["regime"] = regime
             md["vix"] = regime_data.get("vix", 20)
             md["fear_greed"] = regime_data.get("fear_greed", 50)
-            
-            # Map scanner's composite score (0.0 - 1.2) to ta_score (0 - 100) for Bayesian Engine
+
             composite = md.get("composite_score", 0.5)
             md["ta_score"] = min(100, max(0, int(composite * 100)))
-            
-            # Local Bayesian pre-filter: skip expensive LLM calls if the technical setup is weak
+
+            # Phase1 rocket: mechanical ORB/VWAP first — owns entry; Swarm veto only
+            mech = await find_mechanical_signal(ticker, self.data_broker, md, regime)
+            if mech is not None:
+                if ticker in self._brief_top_picks:
+                    mech.confidence = min(0.95, mech.confidence + 0.03)
+                md["setup_type"] = mech.setup_type
+                md["ta_score"] = mech.ta_score
+                # Swarm veto-only for mechanical
+                vetoed = False
+                preset = self.preset_loader._presets.get("pretrade_committee_us")
+                if preset:
+                    try:
+                        advice = await self.swarm.run(
+                            preset=preset,
+                            inputs={
+                                "ticker": ticker,
+                                "price": md.get("price", mech.entry_price),
+                                "regime": regime,
+                                "regime_confidence": regime_data.get("confidence", 0.5),
+                                "conviction": mech.confidence,
+                                "atr_pct": md.get("atr_pct", 0),
+                                "sector": md.get("sector", "unknown"),
+                                "days_to_earnings": md.get("days_to_earnings", 99),
+                                "setup_type": mech.setup_type,
+                            },
+                        )
+                        if getattr(advice, "verdict", None) == "veto":
+                            vetoed = True
+                            logger.info(f"[MECH] Swarm VETO {ticker} {mech.setup_type}")
+                    except Exception as e:
+                        logger.warning(f"[MECH] Swarm veto check failed {ticker}: {e} — fail-open")
+                if not vetoed:
+                    mechanical_results.append({
+                        "decision": "APPROVE",
+                        "ticker": ticker,
+                        "side": "buy",
+                        "direction": "LONG",
+                        "plan": {
+                            "entry_price": mech.entry_price,
+                            "stop_loss": mech.stop_loss,
+                            "take_profit": mech.take_profit,
+                        },
+                        "verdict": {"conviction_score": mech.confidence},
+                        "decision_id": f"mech_{mech.setup_type}",
+                        "setup_type": mech.setup_type,
+                        "mechanical": True,
+                        "md": md,
+                    })
+                    logger.info(
+                        f"[MECH] {mech.setup_type} signal {ticker} "
+                        f"conf={mech.confidence:.2f} entry={mech.entry_price} sl={mech.stop_loss}"
+                    )
+                continue  # mechanical path handled — skip invent queue
+
+            # Invent path: Bayesian pre-filter then Swarm APPROVE
             prelim_dec = self.bayesian.decide(md)
             min_post = 0.85 if high_grade_mode else 0.70
             if self._reversal_active:
@@ -338,10 +460,10 @@ class TradingLoop:
                 "bayesian_score": md.get("bayesian_score", 0.5),
             })
 
-        if not batch_payload:
+        if not batch_payload and not mechanical_results:
             logger.info("No candidates passed pre-filter")
             return
-            
+
         # Cost Optimization: Sort by bayesian score descending and cap at top 3
         batch_payload.sort(key=lambda x: x["bayesian_score"], reverse=True)
         batch_cap = 4 if self._reversal_active else 3
@@ -349,52 +471,49 @@ class TradingLoop:
             logger.info(f"Cost optimization: trimming batch from {len(batch_payload)} to top {batch_cap}")
             batch_payload = batch_payload[:batch_cap]
 
-        logger.info(f"Pre-filter passed {len(batch_payload)} candidates — sending to SwarmEngine")
+        results = list(mechanical_results)
+        if batch_payload:
+            logger.info(f"Pre-filter passed {len(batch_payload)} invent candidates — sending to SwarmEngine")
+            preset = self.preset_loader._presets.get("pretrade_committee_us")
+            if preset:
+                async def _eval_candidate(c_payload):
+                    inputs = {
+                        "ticker": c_payload["ticker"],
+                        "price": c_payload["md"].get("price", 0),
+                        "regime": regime,
+                        "regime_confidence": regime_data.get("confidence", 0.5),
+                        "conviction": c_payload["bayesian_score"],
+                        "atr_pct": c_payload["md"].get("atr_pct", 0),
+                        "sector": c_payload["md"].get("sector", "unknown"),
+                        "days_to_earnings": c_payload["md"].get("days_to_earnings", 99),
+                    }
+                    advice = await self.swarm.run(preset=preset, inputs=inputs)
+                    dec = self.bayesian.decide(c_payload["md"], swarm_advice=advice)
+                    final_decision = "APPROVE" if dec.get("action") in ("proceed", "proceed_reduced") else "REJECT"
+                    final_conviction = dec.get("posterior", 0.5)
+                    return {
+                        "decision": final_decision,
+                        "ticker": c_payload["ticker"],
+                        "plan": {},
+                        "verdict": {"conviction_score": final_conviction},
+                        "decision_id": advice.run_id,
+                        "mechanical": False,
+                        "md": c_payload["md"],
+                    }
 
-        # ── 10. Swarm Evaluation (Parallel execution via Swarm Engine) ─────────
-        preset = self.preset_loader._presets.get("pretrade_committee_us")
-        results = []
-        if preset:
-            async def _eval_candidate(c_payload):
-                inputs = {
-                    "ticker": c_payload["ticker"],
-                    "price": c_payload["md"].get("price", 0),
-                    "regime": regime,
-                    "regime_confidence": regime_data.get("confidence", 0.5),
-                    "conviction": c_payload["bayesian_score"],
-                    "atr_pct": c_payload["md"].get("atr_pct", 0),
-                    "sector": c_payload["md"].get("sector", "unknown"),
-                    "days_to_earnings": c_payload["md"].get("days_to_earnings", 99),
-                }
-                advice = await self.swarm.run(preset=preset, inputs=inputs)
-                
-                # Merge SwarmAdvice into Bayesian prior
-                dec = self.bayesian.decide(c_payload["md"], swarm_advice=advice)
-                final_decision = "APPROVE" if dec.get("action") in ("proceed", "proceed_reduced") else "REJECT"
-                final_conviction = dec.get("posterior", 0.5)
-                
-                return {
-                    "decision": final_decision,
-                    "ticker": c_payload["ticker"],
-                    "plan": {},  # Default to empty plan, stop_loss will be calculated dynamically via ATR
-                    "verdict": {"conviction_score": final_conviction},
-                    "decision_id": advice.run_id,
-                }
-            
-            # Run all swarm evaluations in parallel
-            results = await asyncio.gather(*[_eval_candidate(c) for c in batch_payload], return_exceptions=True)
-            results = [r for r in results if not isinstance(r, Exception)]
-        else:
-            logger.warning("Preset 'pretrade_committee_us' not found, skipping Swarm evaluation")
+                invent = await asyncio.gather(*[_eval_candidate(c) for c in batch_payload], return_exceptions=True)
+                results.extend(r for r in invent if not isinstance(r, Exception))
+            else:
+                logger.warning("Preset 'pretrade_committee_us' not found, skipping Swarm invent")
 
-        self._last_scan_time = datetime.now(timezone.utc)   # update scan gate timestamp
+        self._last_scan_time = datetime.now(timezone.utc)
 
         # ── 11. Save logs + execute approved entries (capped per loop) ────
         max_new = self.risk.max_new_per_loop(regime, reversal_day=self._reversal_active)
         new_this_loop = 0
         for result in results:
             await self.db.agent_logs.insert_one({
-                **result,
+                **{k: v for k, v in result.items() if k != "md"},
                 "created_at": datetime.now(timezone.utc).isoformat(),
             })
             if result.get("decision") == "APPROVE":
@@ -402,13 +521,17 @@ class TradingLoop:
                     logger.info(f"Per-loop cap reached ({max_new} in {regime}) — deferring remaining approvals")
                     break
                 ticker = result["ticker"]
+                is_mech = bool(result.get("mechanical"))
                 conviction = result.get("verdict", {}).get("conviction_score", 0.7)
-                min_conv = self._min_long_conviction(ticker)
+                min_conv = self._min_long_conviction(ticker, regime, mechanical=is_mech)
                 if conviction < min_conv:
                     logger.info(
                         f"Entry BLOCKED for {ticker}: conviction {conviction:.2f} < min {min_conv:.2f}"
                         f"{' (brief pick)' if ticker in self._brief_top_picks else ''}"
+                        f"{' [MECH]' if is_mech else ''}"
                     )
+                    continue
+                if not self._passes_choppy_entry_gate(ticker, conviction, regime, mechanical=is_mech):
                     continue
                 if not self.risk.can_add_position(regime, open_count, portfolio_value, reversal_day=self._reversal_active):
                     swap_ticker = result.get("ticker", "")
@@ -474,13 +597,18 @@ class TradingLoop:
                         logger.info(f"Max positions reached and {swap_ticker} conviction ({conviction}) < {SWAP_MIN_CONVICTION}. Skipping.")
                         break
                 ticker = result["ticker"]
-                md = next((c["md"] for c in batch_payload if c["ticker"] == ticker), {})
+                md = result.get("md") or next((c["md"] for c in batch_payload if c["ticker"] == ticker), {})
+                if self._brain_mode == "leader" and self.signal_bus:
+                    await self._publish_approved_signal(
+                        ticker, result, md, regime, regime_data, signal_type="entry",
+                    )
                 entry_data = {
                     "ticker": ticker,
                     "result": result,
                     "md": md,
                     "portfolio_value": portfolio_value,
                     "regime": regime,
+                    "mechanical": is_mech,
                 }
                 executed = await self._execute_entry(entry_data, open_count, open_positions, portfolio_value, regime)
                 if executed:
@@ -497,6 +625,7 @@ class TradingLoop:
         side = result.get("side", "buy")
         direction = result.get("direction", "LONG")
         is_short = side == "sell"
+        is_mech = bool(entry_data.get("mechanical") or result.get("mechanical"))
 
         conviction = result.get("verdict", {}).get("conviction_score", 0.7)
 
@@ -522,7 +651,7 @@ class TradingLoop:
             return False
 
         if not is_short:
-            min_conv = self._min_long_conviction(ticker)
+            min_conv = self._min_long_conviction(ticker, regime, mechanical=is_mech)
             if conviction < min_conv:
                 logger.info(
                     f"Entry BLOCKED for {ticker}: conviction {conviction:.2f} < min {min_conv:.2f}"
@@ -565,12 +694,16 @@ class TradingLoop:
                 return False
         else:
             # ── LONG path ─────────────────────────────────────────────────
-            confirmed, mom_reason = await confirm_intraday_momentum(
-                self.data_broker, ticker, regime, conviction=conviction, reversal_day=self._reversal_active,
-            )
-            if not confirmed:
-                logger.info(f"Entry BLOCKED for {ticker}: intraday momentum failed — {mom_reason}")
-                return False
+            # Mechanical ORB/VWAP already encodes momentum — skip redundant gate
+            if not is_mech:
+                confirmed, mom_reason = await confirm_intraday_momentum(
+                    self.data_broker, ticker, regime, conviction=conviction, reversal_day=self._reversal_active,
+                )
+                if not confirmed:
+                    logger.info(f"Entry BLOCKED for {ticker}: intraday momentum failed — {mom_reason}")
+                    return False
+            else:
+                logger.info(f"[MECH] Skipping momentum gate for {ticker} (setup={result.get('setup_type')})")
 
         entry_price = float(plan.get("entry_price", md.get("price", 0)))
         if entry_price < MIN_ENTRY_PRICE:
@@ -661,6 +794,9 @@ class TradingLoop:
             "stop_loss": stop_loss,
             "take_profit": take_profit,
             "regime": regime,
+            "setup_type": result.get("setup_type") or md.get("setup_type", "neutral"),
+            "mechanical": is_mech,
+            "conviction": conviction,
             "status": "open",
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -690,7 +826,7 @@ class TradingLoop:
     async def _pre_market_scan(self, regime: str, regime_data: dict, portfolio_value: float):
         """Run T-25min before open: gather overnight intel, analyze macro, queue best candidates."""
         logger.info("[PRE-MARKET] ══════════════════════════════════════════════")
-        logger.info("[PRE-MARKET] Morning intelligence brief + candidate scan starting")
+        logger.info(f"[PRE-MARKET] Morning intelligence brief + candidate scan starting (brain={self._brain_mode})")
         self.broadcast({"type": "premarket_scan_start", "ts": datetime.now(timezone.utc).isoformat()})
         try:
             open_positions = await self.broker.get_positions()
@@ -700,6 +836,31 @@ class TradingLoop:
             slots_available = max(0, max_pos - open_count)
             if slots_available == 0:
                 logger.info("[PRE-MARKET] No slots available — skipping scan")
+                return
+
+            today = datetime.now(timezone.utc).date()
+
+            if self._brain_mode == "consumer":
+                if not self.signal_bus:
+                    logger.warning("[PRE-MARKET] Consumer mode without signal_bus — skipping")
+                    return
+                brief = await self.signal_bus.get_latest_morning_brief()
+                if not brief or brief.get("brief_date") != today.isoformat():
+                    logger.info("[PRE-MARKET] Consumer: waiting for leader's shared morning brief")
+                    return
+                self._brief_avoid = picks_to_set(brief.get("avoid_picks", []))
+                self._brief_top_picks = picks_to_set(brief.get("top_picks", []))
+                self._brief_avoid_date = today
+                self.broadcast({
+                    "type": "morning_brief",
+                    "stance": brief.get("trading_stance", "normal"),
+                    "expected_regime": brief.get("expected_regime", regime),
+                    "hot_sectors": brief.get("hot_sectors", []),
+                    "top_picks": normalize_pick_tickers(brief.get("top_picks", [])),
+                    "brief_summary": brief.get("brief_summary", ""),
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                })
+                logger.info("[PRE-MARKET] Consumer: loaded shared brief — premarket entries come from signal bus at open")
                 return
 
             brief = await run_morning_brief(
@@ -712,15 +873,19 @@ class TradingLoop:
 
             # Persist brief to DB for frontend display
             if brief:
-                await self.db.morning_briefs.insert_one({
+                brief_doc = {
                     **{k: v for k, v in brief.items() if k != "raw_intel"},
+                    "brief_date": today.isoformat(),
                     "raw_intel_summary": {
                         "futures_count": len(brief.get("raw_intel", {}).get("us_futures", {})),
                         "headlines_count": len(brief.get("raw_intel", {}).get("headlines", [])),
                         "movers_count": len(brief.get("raw_intel", {}).get("pre_market_movers", [])),
                     },
                     "created_at": datetime.now(timezone.utc).isoformat(),
-                })
+                }
+                await self.db.morning_briefs.insert_one(brief_doc)
+                if self._brain_mode == "leader" and self.signal_bus:
+                    await self.signal_bus.publish_morning_brief(brief_doc)
                 self.broadcast({
                     "type": "morning_brief",
                     "stance": brief.get("trading_stance", "normal"),
@@ -736,6 +901,9 @@ class TradingLoop:
             brief_top_picks   = picks_to_set(brief.get("top_picks", [])) if brief else set()
             brief_avoid       = picks_to_set(brief.get("avoid_picks", [])) if brief else set()
             brief_hot_sectors = brief.get("hot_sectors", []) if brief else []
+            self._brief_top_picks = brief_top_picks
+            self._brief_avoid = brief_avoid
+            self._brief_avoid_date = today
 
             # If brief says sit_out, don't queue anything
             if brief_stance == "sit_out":
@@ -830,14 +998,20 @@ class TradingLoop:
                 if result.get("decision") == "APPROVE" and len(approved) < slots_available:
                     ticker = result["ticker"]
                     conv = result.get("verdict", {}).get("conviction_score", 0.0)
-                    min_conv = self._min_long_conviction(ticker)
+                    min_conv = self._min_long_conviction(ticker, regime)
                     if conv < min_conv:
                         logger.info(
                             f"[PRE-MARKET] Skipped {ticker}: conviction {conv:.2f} < min {min_conv:.2f}"
                         )
                         continue
+                    if not self._passes_choppy_entry_gate(ticker, conv, regime):
+                        continue
                     md = next((c["md"] for c in batch_payload if c["ticker"] == ticker), {})
                     approved.append({"ticker": ticker, "result": result, "md": md})
+                    if self._brain_mode == "leader" and self.signal_bus:
+                        await self._publish_approved_signal(
+                            ticker, result, md, regime, regime_data, signal_type="premarket",
+                        )
                     source = "📌 brief pick" if ticker in brief_top_picks else "scanner"
                     logger.info(f"[PRE-MARKET] Queued: {ticker} ({source}, conv={result.get('verdict', {}).get('conviction_score', '?')})")
 
@@ -854,6 +1028,221 @@ class TradingLoop:
             })
         except Exception as e:
             logger.error(f"[PRE-MARKET] Scan error: {e}")
+
+    async def _load_brief_lists(self, today: date):
+        if self._brief_avoid_date == today:
+            return
+        brief_doc = None
+        if self._brain_mode == "consumer" and self.signal_bus:
+            brief_doc = await self.signal_bus.get_latest_morning_brief()
+            if brief_doc and brief_doc.get("brief_date") != today.isoformat():
+                logger.info("[BRIEF] Shared brief not from today — deferring avoid/top lists")
+                return
+        else:
+            brief_doc = await self.db.morning_briefs.find_one({}, sort=[("created_at", -1)])
+        if brief_doc:
+            self._brief_avoid = picks_to_set(brief_doc.get("avoid_picks", []))
+            self._brief_top_picks = picks_to_set(brief_doc.get("top_picks", []))
+            self._brief_avoid_date = today
+            if self._brief_avoid:
+                logger.info(f"[BRIEF] Avoid list loaded: {sorted(self._brief_avoid)}")
+            if self._brief_top_picks:
+                logger.info(f"[BRIEF] Top picks loaded: {sorted(self._brief_top_picks)}")
+
+    def _signal_to_entry_data(self, signal: dict, portfolio_value: float, regime: str) -> dict:
+        conviction = signal.get("conviction", 0.7)
+        ticker = signal.get("ticker", "")
+        md = dict(signal.get("md") or {})
+        if not md.get("price") and signal.get("ref_price"):
+            md["price"] = signal.get("ref_price")
+        plan = dict(signal.get("plan") or {})
+        is_mech = bool(signal.get("mechanical"))
+        return {
+            "ticker": ticker,
+            "result": {
+                "verdict": {"conviction_score": conviction},
+                "decision_id": signal.get("swarm_run_id"),
+                "plan": plan,
+                "direction": signal.get("direction", "LONG"),
+                "side": "buy",
+                "setup_type": signal.get("setup_type") or md.get("setup_type"),
+                "mechanical": is_mech,
+            },
+            "md": md,
+            "portfolio_value": portfolio_value,
+            "regime": regime,
+            "signal_id": signal.get("signal_id"),
+            "mechanical": is_mech,
+        }
+
+    async def _publish_approved_signal(self, ticker, result, md, regime, regime_data, signal_type="entry"):
+        conviction = result.get("verdict", {}).get("conviction_score", 0.7)
+        plan = result.get("plan") or {}
+        payload = {
+            "ticker": ticker,
+            "direction": result.get("direction", "LONG"),
+            "signal_type": signal_type,
+            "conviction": conviction,
+            "regime": regime,
+            "ref_price": md.get("price") or plan.get("entry_price", 0),
+            "swarm_run_id": result.get("decision_id"),
+            "rationale": result.get("rationale", ""),
+            "mechanical": bool(result.get("mechanical")),
+            "setup_type": result.get("setup_type") or md.get("setup_type"),
+            "plan": {
+                k: plan[k]
+                for k in ("entry_price", "stop_loss", "take_profit")
+                if k in plan
+            },
+            "md": {
+                k: md[k]
+                for k in ("price", "atr", "atr_pct", "sector", "bayesian_score", "composite_score", "setup_type")
+                if k in md
+            },
+        }
+        # Premarket signals are published ~25 min before open — need TTL past the bell
+        if signal_type == "premarket":
+            payload["valid_until"] = (
+                datetime.now(timezone.utc) + timedelta(minutes=90)
+            ).isoformat()
+        await self.signal_bus.publish_signal(payload)
+
+    async def _prepare_signal_md(self, signal: dict, regime: str, regime_data: dict) -> dict:
+        md = dict(signal.get("md") or {})
+        ticker = signal.get("ticker", "")
+        if not md.get("price"):
+            fresh = await self.scanner.get_ticker_data(ticker)
+            if not fresh.get("error"):
+                md = fresh
+        md.setdefault("price", signal.get("ref_price", 0))
+        md["regime"] = regime
+        md["vix"] = regime_data.get("vix", 20)
+        md["fear_greed"] = regime_data.get("fear_greed", 50)
+        return md
+
+    async def _try_execute_shared_signal(
+        self,
+        signal: dict,
+        regime: str,
+        regime_data: dict,
+        open_count: int,
+        open_positions: list,
+        portfolio_value: float,
+        open_tickers: set,
+        high_grade_mode: bool,
+    ) -> tuple:
+        signal_id = signal.get("signal_id", "")
+        ticker = signal.get("ticker", "")
+        if not signal_id or not ticker:
+            return False, open_count, open_tickers
+        if await self.signal_bus.was_executed(self._account_id, signal_id):
+            return False, open_count, open_tickers
+        if ticker in open_tickers:
+            await self.signal_bus.mark_execution(
+                self._account_id, signal_id, "skipped", "already_open",
+            )
+            return False, open_count, open_tickers
+        if ticker in self._brief_avoid:
+            await self.signal_bus.mark_execution(
+                self._account_id, signal_id, "skipped", "brief_avoid",
+            )
+            return False, open_count, open_tickers
+        sector_ok, sector_reason = can_add_to_sector(ticker, open_positions, regime)
+        if not sector_ok:
+            await self.signal_bus.mark_execution(
+                self._account_id, signal_id, "skipped", f"sector:{sector_reason}",
+            )
+            return False, open_count, open_tickers
+        in_blackout, blackout_reason = await is_in_blackout(ticker)
+        if in_blackout:
+            await self.signal_bus.mark_execution(
+                self._account_id, signal_id, "skipped", f"earnings:{blackout_reason}",
+            )
+            return False, open_count, open_tickers
+
+        md = await self._prepare_signal_md(signal, regime, regime_data)
+        conviction = float(signal.get("conviction", 0.7))
+        is_mech = bool(signal.get("mechanical"))
+        min_conv = self._min_long_conviction(ticker, regime, mechanical=is_mech)
+        if conviction < min_conv:
+            await self.signal_bus.mark_execution(
+                self._account_id, signal_id, "skipped",
+                f"conviction:{conviction:.2f}<{min_conv:.2f}",
+            )
+            return False, open_count, open_tickers
+        if not self._passes_choppy_entry_gate(ticker, conviction, regime, mechanical=is_mech):
+            await self.signal_bus.mark_execution(
+                self._account_id, signal_id, "skipped", "choppy_gate",
+            )
+            return False, open_count, open_tickers
+
+        if not self.risk.can_add_position(regime, open_count, portfolio_value, reversal_day=self._reversal_active):
+            await self.signal_bus.mark_execution(
+                self._account_id, signal_id, "skipped", "max_positions",
+            )
+            return False, open_count, open_tickers
+
+        entry_data = self._signal_to_entry_data(signal, portfolio_value, regime)
+        entry_data["md"] = md
+        executed = await self._execute_entry(entry_data, open_count, open_positions, portfolio_value, regime)
+        if executed:
+            await self.signal_bus.mark_execution(
+                self._account_id, signal_id, "executed", "filled",
+            )
+            return True, open_count + 1, open_tickers | {ticker}
+        await self.signal_bus.mark_execution(
+            self._account_id, signal_id, "skipped", "execute_entry_failed",
+        )
+        return False, open_count, open_tickers
+
+    async def _fire_shared_premarket_signals(
+        self, regime, open_count, open_positions, portfolio_value, open_tickers,
+    ) -> tuple:
+        signals = await self.signal_bus.get_active_signals()
+        pm_signals = [s for s in signals if s.get("signal_type") == "premarket"]
+        if not pm_signals:
+            return open_count, open_tickers
+        logger.info(f"[PRE-MARKET] Consumer executing {len(pm_signals)} shared premarket signals")
+        fired = []
+        regime_data = await self.regime.get_current()
+        for signal in pm_signals:
+            if not self.risk.can_add_position(regime, open_count, portfolio_value, reversal_day=self._reversal_active):
+                break
+            executed, open_count, open_tickers = await self._try_execute_shared_signal(
+                signal, regime, regime_data, open_count, open_positions,
+                portfolio_value, open_tickers, high_grade_mode=False,
+            )
+            if executed:
+                fired.append(signal.get("ticker"))
+        if fired:
+            logger.info(f"[PRE-MARKET] Consumer fired: {fired}")
+        return open_count, open_tickers
+
+    async def _process_consumer_entry_signals(
+        self, regime, regime_data, open_count, open_positions, portfolio_value,
+        open_tickers, high_grade_mode,
+    ) -> tuple:
+        signals = await self.signal_bus.get_active_signals()
+        entry_signals = [
+            s for s in signals
+            if s.get("signal_type") in ("entry", "intraday")
+        ]
+        if not entry_signals:
+            logger.info("[CONSUMER] No active entry signals on bus")
+            return open_count, open_tickers
+        logger.info(f"[CONSUMER] Processing {len(entry_signals)} shared entry signals")
+        max_new = self.risk.max_new_per_loop(regime, reversal_day=self._reversal_active)
+        new_this_loop = 0
+        for signal in entry_signals:
+            if new_this_loop >= max_new:
+                break
+            executed, open_count, open_tickers = await self._try_execute_shared_signal(
+                signal, regime, regime_data, open_count, open_positions,
+                portfolio_value, open_tickers, high_grade_mode,
+            )
+            if executed:
+                new_this_loop += 1
+        return open_count, open_tickers
 
     async def _run_daily_comparison_if_needed(self, regime: str, portfolio_value: float, account: dict):
         """Log daily performance vs indices once per trading day (EOD or catch-up)."""
@@ -918,7 +1307,7 @@ class TradingLoop:
             logger.error(f"[EOD] {len(remaining)} positions still open after force-close — will retry next cycle")
 
     async def _flatten_orphan_positions(self):
-        """Flatten positions left open after market close (missed EOD or failed close)."""
+        """Log overnight carries — selective review runs at market open, not blind flatten."""
         positions = await self.broker.get_positions()
         if not positions:
             return
@@ -929,15 +1318,10 @@ class TradingLoop:
             now_et = datetime.now(timezone.utc)
         if now_et.weekday() >= 5:
             return
-        logger.warning(f"[EOD-CATCHUP] Market closed with {len(positions)} open positions — flattening")
-        await self.broker.close_all_positions(cancel_orders=True)
-        for pos in positions:
-            await self.db.positions.update_one(
-                {"ticker": pos.get("symbol"), "status": "open"},
-                {"$set": {"close_reason": "eod_catchup_close"}},
-            )
-        await asyncio.sleep(2)
-        await self._sync_positions()
+        logger.info(
+            f"[OVERNIGHT-CARRY] {len(positions)} positions held while market closed "
+            f"— selective review at open (keep winners, cut gap losers)"
+        )
 
     @staticmethod
     def _is_post_market_catchup_window() -> bool:

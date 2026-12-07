@@ -28,8 +28,8 @@ PARTIAL_THRESHOLDS = [
 MAX_LOSS_BY_REGIME = {
     "bull":          0.06,   # 6% max loss
     "neutral":       0.04,   # 4% max loss
-    "fear":          0.025,  # 2.5% max loss — CUT FAST in fear
-    "choppy":        0.025,  # 2.5% max loss
+    "fear":          0.035,  # 3.5% — Phase1 rocket breathing room
+    "choppy":        0.035,  # 3.5% — Phase1 rocket breathing room
     "bear_mode":     0.02,   # 2% max loss
     "extreme_fear":  0.015,  # 1.5% max loss
 }
@@ -37,7 +37,7 @@ MAX_LOSS_PCT = 0.06  # fallback
 
 # ── Quick reversal exit (thesis-is-wrong detector) ────────────────────────────
 # If a trade drops this much within the first N minutes, the entry was bad — exit.
-QUICK_REVERSAL_PCT = 0.015       # -1.5% drop
+QUICK_REVERSAL_PCT = 0.022       # -2.2% drop
 QUICK_REVERSAL_WINDOW_MIN = 30   # within first 30 minutes
 
 # ── Momentum fade exit ────────────────────────────────────────────────────────
@@ -65,7 +65,15 @@ REGIME_EXIT_JUMP = 3             # close positions if regime jumps >= 3 severity
 # Re-entry cooldown: don't re-buy a stock we just dumped for losing money
 REENTRY_COOLDOWN_MIN = 120  # 2-hour cooldown after a loss exit
 QUICK_REVERSAL_COOLDOWN_EOD = True  # block same ticker rest-of-day after quick_reversal
-LOSS_EXIT_REASONS = ("max_loss", "quick_reversal", "momentum_fade")
+LOSS_EXIT_REASONS = ("max_loss", "quick_reversal", "momentum_fade", "overnight_exit")
+
+# ── Overnight carry review (market open) ─────────────────────────────────────
+# Positions that missed EOD flat are evaluated selectively — keep winners, cut losers.
+OVERNIGHT_WINNER_KEEP_PCT = 0.008    # +0.8% unrealized → keep (thesis working)
+OVERNIGHT_STRONG_KEEP_PCT = 0.020    # +2% → always keep, protect with trail
+OVERNIGHT_HARD_EXIT_PCT = -0.012     # -1.2% gap → cut (damaged thesis)
+OVERNIGHT_SOFT_EXIT_PCT = -0.004     # -0.4% → cut unless open momentum confirms
+OPEN_REVIEW_WINDOW_MIN = 35          # only run selective review in first N min after open
 
 
 class PositionManager:
@@ -79,6 +87,27 @@ class PositionManager:
         self._tracking: Dict[str, dict] = {}
         # Cooldown expiry per symbol — persisted to DB so restarts don't wipe them
         self._cooldown_expires: Dict[str, datetime] = {}
+
+    @staticmethod
+    def _market_open_utc_today() -> datetime:
+        """Today's US regular session open (9:30 ET) in UTC."""
+        try:
+            from zoneinfo import ZoneInfo
+            et = ZoneInfo("America/New_York")
+        except ImportError:
+            et = timezone(timedelta(hours=-4))
+        now_et = datetime.now(et)
+        open_et = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
+        return open_et.astimezone(timezone.utc)
+
+    @staticmethod
+    def _parse_ts(ts: str) -> Optional[datetime]:
+        if not ts:
+            return None
+        try:
+            return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        except ValueError:
+            return None
 
     @staticmethod
     def _market_close_utc() -> datetime:
@@ -123,6 +152,191 @@ class PositionManager:
         del self._cooldown_expires[symbol]
         return False, ""
 
+    async def _init_tracking(
+        self, symbol: str, regime: str, entry_price: float, current_price: float, is_short: bool,
+    ) -> dict:
+        entry_time = datetime.now(timezone.utc)
+        entry_regime = regime
+        db_pos = await self.db.positions.find_one(
+            {"ticker": symbol, "status": "open"},
+            sort=[("created_at", -1)],
+        )
+        if db_pos:
+            parsed = self._parse_ts(db_pos.get("created_at", ""))
+            if parsed:
+                entry_time = parsed
+            entry_regime = db_pos.get("regime", regime)
+        return {
+            "high_watermark": current_price,
+            "low_watermark": current_price,
+            "entry_price": entry_price,
+            "entry_time": entry_time,
+            "partials_taken": [],
+            "entry_regime": entry_regime,
+            "trailing_active": False,
+            "stop_order_id": None,
+            "breakeven_set": False,
+            "is_short": is_short,
+        }
+
+    async def _is_overnight_carry(self, symbol: str) -> bool:
+        """True if position was opened before today's regular session open."""
+        db_pos = await self.db.positions.find_one(
+            {"ticker": symbol, "status": "open"},
+            sort=[("created_at", -1)],
+        )
+        if not db_pos:
+            return False
+        entry_time = self._parse_ts(db_pos.get("created_at", ""))
+        if not entry_time:
+            return False
+        return entry_time < self._market_open_utc_today()
+
+    async def _decide_overnight_long(
+        self, data_broker, symbol: str, pnl_pct: float, regime: str, conviction: float,
+    ) -> tuple[str, str]:
+        """Return ('keep'|'close', reason)."""
+        from trading.momentum import confirm_intraday_momentum
+
+        if pnl_pct >= OVERNIGHT_STRONG_KEEP_PCT:
+            return "keep", f"strong_winner:{pnl_pct * 100:.1f}%"
+        if pnl_pct >= OVERNIGHT_WINNER_KEEP_PCT:
+            return "keep", f"winner:{pnl_pct * 100:.1f}%"
+        if pnl_pct <= OVERNIGHT_HARD_EXIT_PCT:
+            return "close", f"gap_loser:{pnl_pct * 100:.1f}%"
+
+        momentum_ok, mom_reason = await confirm_intraday_momentum(
+            data_broker, symbol, regime, conviction=conviction, reversal_day=False,
+        )
+
+        if pnl_pct >= 0:
+            if momentum_ok:
+                return "keep", f"flat_green_momentum:{mom_reason}"
+            return "close", f"flat_fading:{mom_reason}"
+
+        if pnl_pct >= OVERNIGHT_SOFT_EXIT_PCT:
+            if momentum_ok and regime in ("bull", "neutral"):
+                return "keep", f"soft_dip_recovery:{mom_reason}"
+            if momentum_ok and pnl_pct >= OVERNIGHT_SOFT_EXIT_PCT + 0.002:
+                return "keep", f"dip_momentum_ok:{mom_reason}"
+            return "close", f"soft_loser_no_momentum:{pnl_pct * 100:.1f}%/{mom_reason}"
+
+        if momentum_ok and regime in ("bull", "neutral") and pnl_pct > OVERNIGHT_HARD_EXIT_PCT:
+            return "keep", f"moderate_dip_bull_momentum:{mom_reason}"
+        return "close", f"underwater_no_thesis:{pnl_pct * 100:.1f}%/{mom_reason}"
+
+    async def review_overnight_carries(self, data_broker, regime: str) -> tuple[bool, List[dict]]:
+        """At market open: keep overnight winners, cut gap losers / failed momentum only.
+
+        Returns (review_ran, actions). review_ran is False if outside the open window.
+        """
+        try:
+            from zoneinfo import ZoneInfo
+            now_et = datetime.now(ZoneInfo("America/New_York"))
+        except ImportError:
+            now_et = datetime.now(timezone.utc)
+
+        if now_et.weekday() >= 5:
+            return True, []
+
+        mins_since_open = (now_et.hour - 9) * 60 + (now_et.minute - 30)
+        if mins_since_open < 0 or mins_since_open > OPEN_REVIEW_WINDOW_MIN:
+            return False, []
+
+        positions = await self.broker.get_positions()
+        if not positions:
+            return True, []
+
+        actions: List[dict] = []
+        for pos in positions:
+            symbol = pos.get("symbol", "")
+            if not symbol or not await self._is_overnight_carry(symbol):
+                continue
+
+            current_price = float(pos.get("current_price", 0))
+            entry_price = float(pos.get("avg_entry_price", 0))
+            qty = abs(int(float(pos.get("qty", 0))))
+            unrealized_pnl = float(pos.get("unrealized_pl", 0))
+            is_short = pos.get("side", "long") == "short"
+
+            if current_price <= 0 or entry_price <= 0 or qty <= 0:
+                continue
+
+            if is_short:
+                pnl_pct = (entry_price - current_price) / entry_price
+            else:
+                pnl_pct = (current_price - entry_price) / entry_price
+
+            db_pos = await self.db.positions.find_one(
+                {"ticker": symbol, "status": "open"}, sort=[("created_at", -1)],
+            )
+            conviction = 0.7
+            if db_pos:
+                # Use stored regime at entry for downgrade check context
+                entry_regime = db_pos.get("regime", regime)
+                track = self._tracking.get(symbol) or await self._init_tracking(
+                    symbol, entry_regime, entry_price, current_price, is_short,
+                )
+                self._tracking[symbol] = track
+                jump = (
+                    REGIME_SEVERITY.get(regime, 1) - REGIME_SEVERITY.get(entry_regime, 1)
+                )
+                if jump >= REGIME_EXIT_JUMP and pnl_pct < OVERNIGHT_WINNER_KEEP_PCT:
+                    decision, reason = "close", f"regime_downgrade:{entry_regime}->{regime}"
+                elif is_short:
+                    from trading.momentum import confirm_short_momentum
+                    if pnl_pct >= OVERNIGHT_WINNER_KEEP_PCT:
+                        decision, reason = "keep", f"short_winner:{pnl_pct * 100:.1f}%"
+                    elif pnl_pct <= OVERNIGHT_HARD_EXIT_PCT:
+                        decision, reason = "close", f"short_gap_loser:{pnl_pct * 100:.1f}%"
+                    else:
+                        ok, mom = await confirm_short_momentum(
+                            data_broker, symbol, regime, conviction=conviction,
+                        )
+                        decision = "keep" if ok else "close"
+                        reason = f"short_momentum:{mom}" if ok else f"short_no_momentum:{mom}"
+                else:
+                    decision, reason = await self._decide_overnight_long(
+                        data_broker, symbol, pnl_pct, regime, conviction,
+                    )
+            else:
+                decision, reason = await self._decide_overnight_long(
+                    data_broker, symbol, pnl_pct, regime, conviction,
+                )
+
+            if decision == "keep":
+                logger.info(
+                    f"[OVERNIGHT] KEEP {symbol}: {reason} (pnl={pnl_pct * 100:+.1f}%, regime={regime})"
+                )
+                actions.append({
+                    "symbol": symbol, "action": "overnight_keep",
+                    "reason": reason, "pnl_pct": round(pnl_pct * 100, 2),
+                })
+                if pnl_pct >= OVERNIGHT_WINNER_KEEP_PCT and symbol in self._tracking:
+                    self._tracking[symbol]["high_watermark"] = max(
+                        self._tracking[symbol]["high_watermark"], current_price,
+                    )
+                continue
+
+            logger.warning(
+                f"[OVERNIGHT] CLOSE {symbol}: {reason} (pnl={pnl_pct * 100:+.1f}%, regime={regime})"
+            )
+            await self._close_full_position(
+                symbol, qty, f"overnight_exit:{reason}", unrealized_pnl,
+            )
+            actions.append({
+                "symbol": symbol, "action": "overnight_exit",
+                "reason": reason, "pnl_pct": round(pnl_pct * 100, 2),
+            })
+
+        if actions:
+            self.broadcast({
+                "type": "overnight_review",
+                "actions": actions,
+                "ts": datetime.now(timezone.utc).isoformat(),
+            })
+        return True, actions
+
     async def manage_positions(self, regime: str):
         """Run every loop cycle — manage all open positions."""
         positions = await self.broker.get_positions()
@@ -153,20 +367,11 @@ class PositionManager:
             else:
                 pnl_pct = (current_price - entry_price) / entry_price
 
-            # Initialize tracking if new position
+            # Initialize tracking if new position (prefer DB entry time for overnight carries)
             if symbol not in self._tracking:
-                self._tracking[symbol] = {
-                    "high_watermark": current_price,  # for longs: highest price seen
-                    "low_watermark": current_price,   # for shorts: lowest price seen
-                    "entry_price": entry_price,
-                    "entry_time": datetime.now(timezone.utc),
-                    "partials_taken": [],
-                    "entry_regime": regime,
-                    "trailing_active": False,
-                    "stop_order_id": None,
-                    "breakeven_set": False,
-                    "is_short": is_short,
-                }
+                self._tracking[symbol] = await self._init_tracking(
+                    symbol, regime, entry_price, current_price, is_short,
+                )
 
             track = self._tracking[symbol]
             track["is_short"] = is_short  # keep in sync with live Alpaca position

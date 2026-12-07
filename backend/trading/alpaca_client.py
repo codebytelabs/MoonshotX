@@ -62,19 +62,26 @@ class AlpacaClient:
     async def submit_market_order(
         self,
         symbol: str,
-        qty: int,
-        side: str,
+        qty: Optional[int] = None,
+        side: str = "buy",
         take_profit_price: Optional[float] = None,
         stop_loss_price: Optional[float] = None,
+        notional: Optional[float] = None,
     ) -> dict:
         data: Dict[str, Any] = {
             "symbol": symbol,
-            "qty": str(qty),
             "side": side,
             "type": "market",
             "time_in_force": "day",
         }
-        if take_profit_price and stop_loss_price:
+        if notional is not None:
+            data["notional"] = f"{float(notional):.9f}".rstrip("0").rstrip(".")
+        elif qty is not None:
+            data["qty"] = str(qty)
+        else:
+            logger.error("submit_market_order requires qty or notional")
+            return {}
+        if notional is None and take_profit_price and stop_loss_price:
             data["order_class"] = "bracket"
             data["take_profit"] = {"limit_price": str(round(take_profit_price, 2))}
             data["stop_loss"] = {"stop_price": str(round(stop_loss_price, 2))}
@@ -83,6 +90,15 @@ class AlpacaClient:
         except Exception as e:
             logger.error(f"submit_order error: {e}")
             return {}
+
+    async def is_fractionable(self, symbol: str) -> bool:
+        """Return True if Alpaca reports the asset as fractionable."""
+        try:
+            asset = await asyncio.to_thread(self._get, f"/v2/assets/{symbol}")
+            return bool(asset.get("fractionable", False))
+        except Exception as e:
+            logger.warning(f"is_fractionable {symbol} error: {e}")
+            return False
 
     async def submit_limit_order(
         self,
