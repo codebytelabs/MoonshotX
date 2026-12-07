@@ -141,7 +141,21 @@ def get_components():
         _bayesian_mgr = BayesianDecisionEngineUS(mode="normal")
         _memory = PersistentMemory()
         _skill_loader = SkillLoader()
-        _chat = OpenRouterChatLLM(api_key=_active_llm_key, model="deepseek/deepseek-v4-flash")
+        _swarm_model = (
+            os.environ.get("SWARM_MODEL")
+            or os.environ.get("Openrouter_Research_Primary_Model")
+            or "minimax/minimax-m4"
+        )
+        _swarm_fallback = (
+            os.environ.get("SWARM_FALLBACK_MODEL")
+            or os.environ.get("Openrouter_Research_Backup_Model")
+            or "moonshotai/kimi-k3.1-pro"
+        )
+        _chat = OpenRouterChatLLM(
+            api_key=_active_llm_key,
+            model=_swarm_model,
+            fallback_model=_swarm_fallback,
+        )
         _registry = create_default_registry(_skill_loader, _memory)
         _swarm_engine = SwarmEngine(chat=_chat, registry=_registry, skill_loader=_skill_loader)
 

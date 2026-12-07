@@ -85,9 +85,12 @@ class LlmChat:
         payload = {
             "model": model,
             "messages": self._build_messages(user_text),
-            "max_tokens": self._max_tokens,
+            "max_tokens": max(2048, int(self._max_tokens or 2048)),
             "temperature": 0.1,
         }
+        effort = os.getenv("OPENROUTER_REASONING_EFFORT", "low").strip().lower()
+        if effort and effort not in ("off", "none", "disabled"):
+            payload["reasoning"] = {"effort": effort}
         try:
             r = _req.post(f"{base}/chat/completions", headers=headers, json=payload, timeout=60)
             r.raise_for_status()

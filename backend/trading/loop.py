@@ -4,6 +4,7 @@ import inspect
 import json
 import logging
 import os
+import time
 from dataclasses import asdict
 from datetime import datetime, timezone, date, timedelta
 from trading import timemachine, timezone_calendar
@@ -84,6 +85,10 @@ class TradingLoop:
         self._daily_entered_date: date = None
         self._reversal_entries_today: int = 0
         self._overnight_review_date: date = None
+        self._swarm_verdict_cache: dict = {}
+        self._swarm_cost_today: float = 0.0
+        self._swarm_cost_date: date = None
+        self._swarm_budget_logged_date: date = None
 
     async def run(self, state):
         """Main loop — runs every 60s while state.is_running is True."""
@@ -105,24 +110,107 @@ class TradingLoop:
         logger.info("Trading loop stopped")
 
     def _get_pretrade_preset(self):
+        preferred = os.environ.get("SWARM_PRETRADE_PRESET", "").strip()
         presets = getattr(self.preset_loader, "_presets", None)
         if isinstance(presets, dict):
+            if preferred and preferred in presets:
+                return presets[preferred]
             return presets.get("pretrade_committee_v2") or presets.get("pretrade_committee_us")
         if hasattr(self.preset_loader, "get"):
+            if preferred:
+                chosen = self.preset_loader.get(preferred)
+                if chosen:
+                    return chosen
             return self.preset_loader.get("pretrade_committee_v2") or self.preset_loader.get("pretrade_committee_us")
         return None
 
-    async def _run_swarm(self, preset, inputs: dict, timeout_seconds: int = 6):
+    async def _run_swarm(self, preset, inputs: dict, timeout_seconds: int | None = None):
+        from swarm.advice import SwarmAdvice
+
+        if os.environ.get("SWARM_ENABLED", "true").lower() == "false":
+            return SwarmAdvice.neutral(preset=preset.name, run_id="disabled")
+
+        today = datetime.now(timezone.utc).date()
+        if self._swarm_cost_date != today:
+            self._swarm_cost_date = today
+            self._swarm_cost_today = 0.0
+            self._swarm_budget_logged_date = None
+
+        daily_budget = float(os.environ.get("SWARM_DAILY_BUDGET_USD", "1.50") or "1.50")
+        if daily_budget > 0 and self._swarm_cost_today >= daily_budget:
+            if self._swarm_budget_logged_date != today:
+                self._swarm_budget_logged_date = today
+                logger.warning(f"[swarm] Daily budget ${daily_budget:.2f} reached (${self._swarm_cost_today:.4f}) — failing open")
+            return SwarmAdvice.neutral(preset=preset.name, run_id="budget_cap")
+
+        # TTL + price-drift cache for pre-trade checks (avoids 3-min repeat LLM bursts on unchanged setups)
+        preset_name = getattr(preset, "name", "")
+        cache_ttl = int(os.environ.get("SWARM_CACHE_TTL_SECONDS", "900") or "900")
+        cache_key = None
+        cur_price = float(inputs.get("price") or 0.0)
+        if cache_ttl > 0 and preset_name.startswith("pretrade"):
+            cache_key = (
+                str(inputs.get("ticker", "")).upper(),
+                str(inputs.get("direction", "LONG")).upper(),
+                str(inputs.get("setup_type", "invent")),
+                str(inputs.get("regime", "")),
+            )
+            cached = self._swarm_verdict_cache.get(cache_key)
+            if cached is not None:
+                cached_ts, cached_px, cached_advice = cached
+                drift = abs(cur_price - cached_px) / cached_px if cached_px > 0 and cur_price > 0 else 1.0
+                if (time.monotonic() - cached_ts) < cache_ttl and drift < 0.0075:
+                    logger.info(f"[swarm] Cache hit {cache_key[0]} ({cache_key[1]}/{cache_key[2]}) drift={drift:.2%} — $0 LLM call")
+                    return cached_advice
+
+        eff_timeout = timeout_seconds if timeout_seconds is not None else int(os.environ.get("SWARM_TIMEOUT_SECONDS", "20") or "20")
         run_fn = self.swarm.run
         try:
             sig = inspect.signature(run_fn)
             params = sig.parameters
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
             if has_var_kw or "timeout_seconds" in params:
-                return await run_fn(preset=preset, inputs=inputs, timeout_seconds=timeout_seconds)
-            return await run_fn(preset=preset, inputs=inputs)
+                advice = await run_fn(preset=preset, inputs=inputs, timeout_seconds=eff_timeout)
+            else:
+                advice = await run_fn(preset=preset, inputs=inputs)
         except (TypeError, ValueError):
-            return await run_fn(preset=preset, inputs=inputs)
+            advice = await run_fn(preset=preset, inputs=inputs)
+
+        self._swarm_cost_today += float(getattr(advice, "cost_usd", 0.0) or 0.0)
+        gates = getattr(advice, "risk_gates_triggered", None) or []
+        if cache_key is not None and "swarm_api_unavailable" not in gates:
+            self._swarm_verdict_cache[cache_key] = (time.monotonic(), cur_price, advice)
+        return advice
+
+    async def _batch_filter_candidates(
+        self,
+        batch_payload: list[dict],
+        regime: str,
+        regime_data: dict,
+        max_keep: int,
+    ) -> list[dict]:
+        """Use 1 batched LLM screen when multiple candidates exist, avoiding N×Swarm bursts."""
+        batch_payload.sort(key=lambda x: x["bayesian_score"], reverse=True)
+        if (
+            os.environ.get("BATCH_PREFILTER_SCREEN", "false").lower() != "true"
+            or len(batch_payload) <= 1
+            or not hasattr(self.pipeline, "_batch_screen")
+            or not callable(getattr(self.pipeline, "_compact_ticker_data", None))
+        ):
+            return batch_payload[:max_keep]
+        try:
+            compact = [self.pipeline._compact_ticker_data(c["ticker"], c["md"]) for c in batch_payload[:10]]
+            shortlist = await self.pipeline._batch_screen(compact, regime, regime_data)
+            passed_syms = [s.get("sym") for s in (shortlist or []) if s.get("sym")]
+            if passed_syms:
+                by_sym = {c["ticker"]: c for c in batch_payload}
+                filtered = [by_sym[sym] for sym in passed_syms if sym in by_sym]
+                if filtered:
+                    logger.info(f"[BATCH GATE] Screened {len(batch_payload)} → {len(filtered)} finalists: {[c['ticker'] for c in filtered[:max_keep]]}")
+                    return filtered[:max_keep]
+        except Exception as exc:
+            logger.warning(f"[BATCH GATE] _batch_screen failed ({exc}) — falling back to Bayesian top-{max_keep}")
+        return batch_payload[:max_keep]
 
     def _bayesian_decide(self, md: dict, swarm_advice=None, timemachine_res=None) -> dict:
         decide_fn = self.bayesian.decide
@@ -252,7 +340,7 @@ class TradingLoop:
             "regime_data": regime_data,
             "risk_stats": self.risk.get_stats(),
             "reversal_day": self._reversal_active,
-            "llm_cost_today": round(self.pipeline.llm_cost_today, 4),
+            "llm_cost_today": round(float(self.pipeline.llm_cost_today) + float(self._swarm_cost_today), 4),
             "ts": datetime.now(timezone.utc).isoformat(),
         })
 
@@ -523,7 +611,7 @@ class TradingLoop:
                                 "setup_type": mech.setup_type,
                                 "direction": direction,
                             },
-                            timeout_seconds=6,
+                            timeout_seconds=None,
                         )
                         if getattr(advice_or_none, "verdict", None) == "veto":
                             vetoed = True
@@ -589,11 +677,11 @@ class TradingLoop:
             logger.info("No candidates passed pre-filter")
             return
 
-        # Cost Optimization: Sort by bayesian score descending and cap at top 3
-        batch_payload.sort(key=lambda x: x["bayesian_score"], reverse=True)
+        # Cost Optimization: Sort by bayesian score + single batched LLM screen for multi-candidate batches
         batch_cap = 4 if self._reversal_active else 3
-        if len(batch_payload) > batch_cap:
-            logger.info(f"Cost optimization: trimming batch from {len(batch_payload)} to top {batch_cap}")
+        if len(batch_payload) > 1:
+            batch_payload = await self._batch_filter_candidates(batch_payload, regime, regime_data, batch_cap)
+        else:
             batch_payload = batch_payload[:batch_cap]
 
         results = list(mechanical_results)
@@ -612,7 +700,7 @@ class TradingLoop:
                         "sector": c_payload["md"].get("sector", "unknown"),
                         "days_to_earnings": c_payload["md"].get("days_to_earnings", 99),
                     }
-                    advice = await self._run_swarm(preset=preset, inputs=inputs, timeout_seconds=6)
+                    advice = await self._run_swarm(preset=preset, inputs=inputs, timeout_seconds=None)
                     dec = self._bayesian_decide(c_payload["md"], swarm_advice=advice)
                     final_decision = "APPROVE" if dec.get("action") in ("proceed", "proceed_reduced") else "REJECT"
                     final_conviction = dec.get("posterior", 0.5)
@@ -1082,7 +1170,7 @@ class TradingLoop:
             # Remove avoid picks
             all_candidates = [c for c in all_candidates if c not in brief_avoid]
 
-            # ── STEP 3: Pre-filter (no LLM) ──────────────────────────────────
+            # ── STEP 3: Pre-filter (Bayesian gate + single batch LLM screen) ──
             batch_payload = []
             for ticker in all_candidates:
                 if ticker in open_tickers:
@@ -1101,10 +1189,15 @@ class TradingLoop:
                 md["fear_greed"] = regime_data.get("fear_greed", 50)
                 # Tag brief top picks for pipeline awareness
                 md["brief_top_pick"] = ticker in brief_top_picks
+                bay_dec = self._bayesian_decide(md)
+                bay_post = float(bay_dec.get("posterior", md.get("bayesian_score", 0.5)) or 0.5)
+                min_pm_post = 0.50 if ticker in brief_top_picks else 0.58
+                if bay_post < min_pm_post:
+                    continue
                 batch_payload.append({
                     "ticker": ticker,
                     "md": md,
-                    "bayesian_score": md.get("bayesian_score", 0.5),
+                    "bayesian_score": bay_post,
                 })
                 if len(batch_payload) >= PRE_MARKET_CANDIDATES:
                     break
@@ -1113,7 +1206,10 @@ class TradingLoop:
                 logger.info("[PRE-MARKET] No candidates passed pre-filter")
                 return
 
-            # ── STEP 4: Swarm Evaluation (Parallel execution via Swarm Engine) ──
+            pm_cap = min(max(1, slots_available), int(os.environ.get("PRE_MARKET_SWARM_CAP", "3") or "3"))
+            batch_payload = await self._batch_filter_candidates(batch_payload, regime, regime_data, pm_cap)
+
+            # ── STEP 4: Swarm Evaluation (Only shortlisted finalists) ──
             preset = self._get_pretrade_preset()
             results = []
             if preset:
@@ -1128,7 +1224,7 @@ class TradingLoop:
                         "sector": c_payload["md"].get("sector", "unknown"),
                         "days_to_earnings": c_payload["md"].get("days_to_earnings", 99),
                     }
-                    advice = await self._run_swarm(preset=preset, inputs=inputs, timeout_seconds=6)
+                    advice = await self._run_swarm(preset=preset, inputs=inputs, timeout_seconds=None)
                     
                     # Merge SwarmAdvice into Bayesian prior
                     dec = self._bayesian_decide(c_payload["md"], swarm_advice=advice)

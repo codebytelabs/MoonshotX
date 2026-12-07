@@ -289,9 +289,14 @@ async def run_morning_brief(
         from agent.providers import OpenRouterChatLLM
         from swarm.engine import SwarmEngine
         
-        mb_model = os.environ.get("MORNING_BRIEF_MODEL", "perplexity/sonar-pro-search")
-        logger.info(f"[MORNING BRIEF] Using model: {mb_model}")
-        mb_chat = OpenRouterChatLLM(api_key=os.environ.get("OPENROUTER_API_KEY", ""), model=mb_model)
+        mb_model = os.environ.get("MORNING_BRIEF_MODEL", "moonshotai/kimi-k3.1-pro")
+        mb_fallback = os.environ.get("Openrouter_Research_Primary_Model", "minimax/minimax-m4")
+        logger.info(f"[MORNING BRIEF] Using model: {mb_model} (fallback={mb_fallback})")
+        mb_chat = OpenRouterChatLLM(
+            api_key=os.environ.get("OPENROUTER_API_KEY", ""),
+            model=mb_model,
+            fallback_model=mb_fallback,
+        )
         mb_engine = SwarmEngine(
             chat=mb_chat,
             registry=swarm_engine._registry,

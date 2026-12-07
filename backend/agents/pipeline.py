@@ -30,10 +30,10 @@ if LLM_PROVIDER == "ollama":
 else:
     # Default: openrouter
     LLM_PROVIDER   = "openrouter"
-    QUICK_MODEL    = os.environ.get("Openrouter_Quick_Primary_Model",    "deepseek/deepseek-v4-flash")
-    QUICK_FALLBACK = os.environ.get("Openrouter_Quick_Backup_Model",     "deepseek/deepseek-v4-flash")
-    DEEP_MODEL     = os.environ.get("Openrouter_Research_Primary_Model", "deepseek/deepseek-v4-flash")
-    DEEP_FALLBACK  = os.environ.get("Openrouter_Research_Backup_Model",  "deepseek/deepseek-v4-flash")
+    QUICK_MODEL    = os.environ.get("Openrouter_Quick_Primary_Model",    "minimax/minimax-m4")
+    QUICK_FALLBACK = os.environ.get("Openrouter_Quick_Backup_Model",     "moonshotai/kimi-k3.1-pro")
+    DEEP_MODEL     = os.environ.get("Openrouter_Research_Primary_Model", "minimax/minimax-m4")
+    DEEP_FALLBACK  = os.environ.get("Openrouter_Research_Backup_Model",  "moonshotai/kimi-k3.1-pro")
     _LLM_API_KEY   = os.environ.get("OPENROUTER_API_KEY", os.environ.get("EMERGENT_LLM_KEY", ""))
 
 logger.info(
@@ -45,6 +45,12 @@ logger.info(
 # Approximate cost per call (USD) for budget tracking
 _COST_MAP = {
     # openrouter
+    "minimax/minimax-m4":                           0.002500,
+    "moonshotai/kimi-k3.1-pro":                     0.004500,
+    "~google/gemini-hydrogen-latest":               0.011000,
+    "google/gemini-4-hydrogen":                     0.011000,
+    "deepseek/deepseek-chat":                       0.000400,
+    "deepseek/deepseek-v4-flash":                   0.000100,
     "google/gemini-2.5-flash-lite-preview-09-2025": 0.000040,
     "google/gemini-3.1-flash-lite-preview":         0.000040,
     "anthropic/claude-haiku-4-5":                   0.001300,

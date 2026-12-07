@@ -24,6 +24,14 @@ from trading.timemachine import _DAY_BARS_CACHE
 _ET = ZoneInfo("America/New_York")
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_swarm_env(monkeypatch):
+    monkeypatch.setenv("SWARM_ENABLED", "true")
+    monkeypatch.setenv("SWARM_PRETRADE_PRESET", "pretrade_committee_v2")
+    monkeypatch.setenv("BATCH_PREFILTER_SCREEN", "false")
+    monkeypatch.setenv("SWARM_DAILY_BUDGET_USD", "5.00")
+
+
 # ── In-memory DB & Broker Test Doubles ────────────────────────────────────────
 
 class _FakeCursor:

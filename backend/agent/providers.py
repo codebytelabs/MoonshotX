@@ -28,11 +28,17 @@ class ChatResponse:
     latency_ms: int = 0
 
 _COST_TABLE: dict[str, tuple[float, float]] = {
+    "minimax/minimax-m4": (0.00080, 0.00310),
+    "moonshotai/kimi-k3.1-pro": (0.000253, 0.00810),
+    "~google/gemini-hydrogen-latest": (0.00150, 0.00750),
+    "google/gemini-4-hydrogen": (0.00150, 0.00750),
+    "deepseek/deepseek-chat": (0.00032, 0.00089),
+    "deepseek/deepseek-v4-flash": (0.00009, 0.00018),
     "anthropic/claude-haiku-4-5": (0.00080, 0.00400),
     "anthropic/claude-sonnet-4-5": (0.003, 0.015),
     "anthropic/claude-opus-4": (0.015, 0.075),
     "google/gemini-2.5-flash-lite-preview-09-2025": (0.00010, 0.00040),
-    "google/gemini-3.1-flash-lite-preview": (0.00010, 0.00040),
+    "google/gemini-3.1-flash-lite-preview": (0.00025, 0.00150),
     "openai/gpt-4o-mini": (0.00015, 0.0006),
     "openai/gpt-4o": (0.0025, 0.01),
     "openai/o1-mini": (0.003, 0.012),
@@ -50,20 +56,26 @@ class ChatLLM(Protocol):
 
 class OpenRouterChatLLM:
     def __init__(self, api_key: str, model: str,
-                 base_url: str = "https://openrouter.ai/api/v1", timeout: float = 60.0):
+                 base_url: str = "https://openrouter.ai/api/v1", timeout: float = 60.0,
+                 fallback_model: str | None = None, reasoning_effort: str | None = None):
         self.api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.fallback_model = (fallback_model if fallback_model is not None else os.environ.get("SWARM_FALLBACK_MODEL", "")).strip()
+        effort = reasoning_effort if reasoning_effort is not None else os.environ.get("OPENROUTER_REASONING_EFFORT", "low")
+        self.reasoning_effort = effort.strip().lower()
 
-    async def chat(self, messages, tools=None, temperature=0.2, max_tokens=4096):
+    async def _post_model(self, model: str, messages, tools, temperature: float, max_tokens: int) -> ChatResponse:
         t0 = time.monotonic()
         body: dict[str, Any] = {
-            "model": self.model,
+            "model": model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": max_tokens,
+            "max_tokens": max(2048, int(max_tokens or 2048)),
         }
+        if self.reasoning_effort and self.reasoning_effort not in ("off", "none", "disabled"):
+            body["reasoning"] = {"effort": self.reasoning_effort}
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
@@ -86,6 +98,9 @@ class OpenRouterChatLLM:
         msg = choice["message"]
 
         text = msg.get("content") or ""
+        if not text and not msg.get("tool_calls"):
+            raise ValueError(f"Empty completion content from {model}")
+
         tool_calls: list[ToolCall] = []
         for tc in msg.get("tool_calls") or []:
             args = tc["function"].get("arguments", "{}")
@@ -105,10 +120,25 @@ class OpenRouterChatLLM:
             tool_calls=tool_calls,
             usage_input_tokens=in_tok,
             usage_output_tokens=out_tok,
-            cost_usd=_estimate_cost(self.model, in_tok, out_tok),
-            model=self.model,
+            cost_usd=_estimate_cost(model, in_tok, out_tok),
+            model=model,
             latency_ms=latency_ms,
         )
+
+    async def chat(self, messages, tools=None, temperature=0.2, max_tokens=4096):
+        candidates = [self.model]
+        if self.fallback_model and self.fallback_model != self.model:
+            candidates.append(self.fallback_model)
+        last_exc: Exception | None = None
+        for idx, m in enumerate(candidates):
+            try:
+                return await self._post_model(m, messages, tools, temperature, max_tokens)
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(candidates):
+                    _lg.warning(f"OpenRouter primary {m} failed ({exc}) — falling back to {candidates[idx + 1]}")
+        assert last_exc is not None
+        raise last_exc
 
 class OllamaChatLLM(OpenRouterChatLLM):
     def __init__(self, model: str, base_url: str = "http://localhost:11434/v1", timeout: float = 120.0):
