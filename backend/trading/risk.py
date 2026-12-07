@@ -144,6 +144,12 @@ class RiskManager:
         """Max new entries allowed per single loop cycle."""
         return _get_profile(regime).get("max_new_per_loop", 2)
 
+    def _effective_daily_pnl(self) -> float:
+        """Use worst of realized daily_pnl and live equity delta (unrealized + realized)."""
+        if self.current_capital > 0 and self.initial_capital > 0:
+            return min(self.daily_pnl, self.current_capital - self.initial_capital)
+        return self.daily_pnl
+
     # ── Trade gates ───────────────────────────────────────────────────────
 
     def can_trade(self, regime: str) -> tuple[bool, str]:
@@ -166,7 +172,7 @@ class RiskManager:
             return False, f"Max daily trades reached ({max_trades})"
 
         if self.current_capital > 0 and self.initial_capital > 0:
-            daily_loss_pct = self.daily_pnl / self.initial_capital
+            daily_loss_pct = self._effective_daily_pnl() / self.initial_capital
             if daily_loss_pct <= -BASE_CONFIG["max_daily_loss_pct"]:
                 return False, f"Daily loss limit hit ({daily_loss_pct:.1%})"
 
@@ -188,7 +194,7 @@ class RiskManager:
             return False, f"Consecutive loss pause until {self.pause_until.strftime('%H:%M')}"
 
         if self.current_capital > 0 and self.initial_capital > 0:
-            daily_loss_pct = self.daily_pnl / self.initial_capital
+            daily_loss_pct = self._effective_daily_pnl() / self.initial_capital
             if daily_loss_pct <= -BASE_CONFIG["max_daily_loss_pct"]:
                 return False, f"Daily loss limit hit ({daily_loss_pct:.1%})"
 

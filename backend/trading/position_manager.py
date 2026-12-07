@@ -678,7 +678,9 @@ class PositionManager:
         return actions
 
     def _check_regime_exit(self, symbol: str, current_regime: str, track: dict, pnl_pct: float) -> Optional[str]:
-        """Close if regime jumped severely since entry."""
+        """Close if regime jumped severely since entry or entered extreme_fear."""
+        if current_regime == "extreme_fear":
+            return f"{track['entry_regime']}->extreme_fear (emergency)"
         entry_sev = REGIME_SEVERITY.get(track["entry_regime"], 1)
         current_sev = REGIME_SEVERITY.get(current_regime, 1)
         jump = current_sev - entry_sev
@@ -733,8 +735,8 @@ class PositionManager:
             return None
 
         if is_short:
-            # Short breakeven: buy-cover stop just ABOVE entry (if price reverses back above entry, cover near flat)
-            be_price = round(entry_price * (1 + BREAKEVEN_BUFFER_PCT), 2)
+            # Short breakeven: buy-cover stop just BELOW entry (lock in tiny profit)
+            be_price = round(entry_price * (1 - BREAKEVEN_BUFFER_PCT), 2)
             stop_side = "buy"
         else:
             # Long breakeven: sell stop just ABOVE entry (lock in tiny profit)

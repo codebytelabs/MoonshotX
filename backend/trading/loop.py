@@ -89,6 +89,7 @@ class TradingLoop:
         self._swarm_cost_today: float = 0.0
         self._swarm_cost_date: date = None
         self._swarm_budget_logged_date: date = None
+        self._flash_halt_until = None
 
     async def run(self, state):
         """Main loop — runs every 60s while state.is_running is True."""
@@ -415,6 +416,17 @@ class TradingLoop:
         if force_close_hit:
             await self._force_close_all_eod(mins_to_close if mins_to_close is not None else 0.0)
             await self._run_daily_comparison_if_needed(regime, portfolio_value, account)
+            return
+
+        # ── 5b-ii. Flash-crash emergency circuit breaker ──────────────────
+        last_eq = float(account.get("last_equity", portfolio_value) or portfolio_value)
+        flash_tripped, flash_reason = await self._check_flash_crash(regime, equity, last_eq)
+        if flash_tripped:
+            await self._handle_flash_crash(flash_reason)
+            return
+        if self._flash_halt_until and datetime.now(timezone.utc) < self._flash_halt_until:
+            logger.warning(f"[FLASH HALT] Active until {self._flash_halt_until.strftime('%H:%M')} UTC — managing existing positions only")
+            await self.position_mgr.manage_positions(regime)
             return
 
         # ── 5c. Manage open positions (trailing stops, partials, stale) ──
@@ -1600,6 +1612,73 @@ class TradingLoop:
                     )
             except Exception as e:
                 logger.warning(f"[EOD] postmortem_us swarm failed: {e}")
+
+    async def _check_flash_crash(self, regime: str, equity: float, last_equity: float) -> tuple[bool, str]:
+        """Detect live unrealized equity plunges, extreme_fear, or sudden SPY 5m crashes."""
+        if regime == "extreme_fear":
+            return True, "regime_extreme_fear"
+
+        max_eq_drop = float(os.environ.get("FLASH_EQUITY_DROP_PCT", "0.03") or "0.03")
+        if equity > 0 and last_equity > 0:
+            eq_ret = (equity - last_equity) / last_equity
+            if eq_ret <= -max_eq_drop:
+                return True, f"intraday_equity_drop:{eq_ret:.1%}"
+
+        try:
+            bars = await self.data_broker.get_bars("SPY", "5Min", limit=3)
+            if bars and len(bars) >= 1:
+                last_b = bars[-1]
+                b_open = float(last_b.get("o", last_b.get("open", 0)) or 0)
+                b_close = float(last_b.get("c", last_b.get("close", 0)) or 0)
+                bar_drop = float(os.environ.get("FLASH_SPY_5M_DROP_PCT", "0.022") or "0.022")
+                if b_open > 0 and b_close > 0 and (b_close - b_open) / b_open <= -bar_drop:
+                    return True, f"spy_5m_shock:{(b_close - b_open) / b_open:.1%}"
+                if len(bars) >= 3:
+                    first_open = float(bars[0].get("o", bars[0].get("open", 0)) or 0)
+                    cascade_drop = float(os.environ.get("FLASH_SPY_15M_DROP_PCT", "0.030") or "0.030")
+                    if first_open > 0 and b_close > 0 and (b_close - first_open) / first_open <= -cascade_drop:
+                        return True, f"spy_15m_cascade:{(b_close - first_open) / first_open:.1%}"
+        except Exception as exc:
+            logger.debug(f"[FLASH CHECK] SPY bars check skipped: {exc}")
+
+        return False, ""
+
+    async def _handle_flash_crash(self, reason: str):
+        """Emergency circuit breaker: flatten open longs, cancel pending buys, pause new entries."""
+        halt_mins = int(os.environ.get("FLASH_HALT_MINUTES", "60") or "60")
+        self._flash_halt_until = datetime.now(timezone.utc) + timedelta(minutes=halt_mins)
+        logger.error(f"[FLASH CRASH GUARD] Triggered ({reason}) — closing open longs & halting {halt_mins}m")
+
+        try:
+            open_orders = await self.broker.get_orders(status="open")
+            for o in open_orders or []:
+                if o.get("side") == "buy" and o.get("id"):
+                    await self.broker.cancel_order(o["id"])
+        except Exception as exc:
+            logger.warning(f"[FLASH CRASH GUARD] Failed cancelling buy orders: {exc}")
+
+        positions = await self.broker.get_positions()
+        closed_syms = []
+        for pos in positions or []:
+            sym = pos.get("symbol", "")
+            if sym and pos.get("side", "long") != "short":
+                try:
+                    await self.broker.close_position(sym)
+                    await self.db.positions.update_one(
+                        {"ticker": sym, "status": "open"},
+                        {"$set": {"close_reason": f"flash_crash:{reason}"}},
+                    )
+                    closed_syms.append(sym)
+                except Exception as exc:
+                    logger.error(f"[FLASH CRASH GUARD] Failed closing {sym}: {exc}")
+
+        self.broadcast({
+            "type": "flash_crash_halt",
+            "reason": reason,
+            "closed_longs": closed_syms,
+            "halt_minutes": halt_mins,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        })
 
     async def _force_close_all_eod(self, mins_to_close: float):
         """Force-close all open positions every cycle in the EOD window until flat."""
