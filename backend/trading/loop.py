@@ -1,8 +1,13 @@
 """Main trading loop — orchestrates all components."""
 import asyncio
+import inspect
+import json
 import logging
 import os
+from dataclasses import asdict
 from datetime import datetime, timezone, date, timedelta
+from trading import timemachine, timezone_calendar
+from trading.bayesian_engine import time_bucket_for
 from trading.position_manager import PositionManager
 from trading.correlation import can_add_to_sector, get_concentration_summary
 from trading.earnings import is_in_blackout
@@ -10,6 +15,7 @@ from trading.momentum import confirm_intraday_momentum, confirm_short_momentum
 from trading.morning_brief import run_morning_brief, normalize_pick_tickers, picks_to_set
 from trading.market_compare import log_daily_comparison
 from trading.reversal import update_reversal_state, REVERSAL_MAX_DAILY_ENTRIES, MIN_REVERSAL_CONVICTION
+from trading.risk import marketable_limit_price
 from trading.scanner import BROAD_WATCHLIST
 from trading.chiron import run_chiron
 from trading.strategies.mechanical import find_mechanical_signal
@@ -83,6 +89,11 @@ class TradingLoop:
         """Main loop — runs every 60s while state.is_running is True."""
         logger.info("Trading loop started")
         await self.position_mgr.load_cooldowns()
+        if hasattr(self.bayesian, "load_priors"):
+            try:
+                await self.bayesian.load_priors(self.db)
+            except Exception as e:
+                logger.warning(f"Failed to load Bayesian priors: {e}")
         while state.is_running:
             try:
                 await self._cycle(state)
@@ -92,6 +103,47 @@ class TradingLoop:
                 logger.error(f"Loop cycle error: {e}")
             await asyncio.sleep(60)
         logger.info("Trading loop stopped")
+
+    def _get_pretrade_preset(self):
+        presets = getattr(self.preset_loader, "_presets", None)
+        if isinstance(presets, dict):
+            return presets.get("pretrade_committee_v2") or presets.get("pretrade_committee_us")
+        if hasattr(self.preset_loader, "get"):
+            return self.preset_loader.get("pretrade_committee_v2") or self.preset_loader.get("pretrade_committee_us")
+        return None
+
+    async def _run_swarm(self, preset, inputs: dict, timeout_seconds: int = 6):
+        run_fn = self.swarm.run
+        try:
+            sig = inspect.signature(run_fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if has_var_kw or "timeout_seconds" in params:
+                return await run_fn(preset=preset, inputs=inputs, timeout_seconds=timeout_seconds)
+            return await run_fn(preset=preset, inputs=inputs)
+        except (TypeError, ValueError):
+            return await run_fn(preset=preset, inputs=inputs)
+
+    def _bayesian_decide(self, md: dict, swarm_advice=None, timemachine_res=None) -> dict:
+        decide_fn = self.bayesian.decide
+        try:
+            sig = inspect.signature(decide_fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kwargs = {}
+            if has_var_kw or "swarm_advice" in params:
+                kwargs["swarm_advice"] = swarm_advice
+            if has_var_kw or "timemachine" in params:
+                kwargs["timemachine"] = timemachine_res
+            return decide_fn(md, **kwargs)
+        except (TypeError, ValueError):
+            try:
+                return decide_fn(md, swarm_advice=swarm_advice, timemachine=timemachine_res)
+            except TypeError:
+                try:
+                    return decide_fn(md, swarm_advice=swarm_advice)
+                except TypeError:
+                    return decide_fn(md)
 
     def _min_long_conviction(self, ticker: str, regime: str | None = None, mechanical: bool = False) -> float:
         """Minimum conviction for long entries — regime-aware floors."""
@@ -151,6 +203,10 @@ class TradingLoop:
         regime_data = await self.regime.get_current()
         regime = regime_data.get("regime", "neutral")
         state.regime = regime
+        if hasattr(state, "raw_regime"):
+            state.raw_regime = regime_data.get("raw_regime", regime)
+        if hasattr(state, "confirmation_steps"):
+            state.confirmation_steps = regime_data.get("confirmation_steps", 3)
 
         # Update regime in DB
         await self.db.regime_history.insert_one({
@@ -250,23 +306,47 @@ class TradingLoop:
         self._prior_regime = regime
 
         # ── 5b. EOD force-close check ────────────────────────────────────
+        et_now = timezone_calendar.now_et()
         next_close_str = clock.get("next_close", "")
         mins_to_close = None
+        force_close_hit = False
+        no_entry_hit = False
         if next_close_str:
             next_close_dt = datetime.fromisoformat(next_close_str.replace("Z", "+00:00"))
             mins_to_close = (next_close_dt - datetime.now(timezone.utc)).total_seconds() / 60
+            force_close_hit = mins_to_close <= EOD_CLOSE_MINS
+            no_entry_hit = mins_to_close <= EOD_NO_ENTRY_MINS
+        elif timezone_calendar.is_trading_day(et_now.date()):
+            open_dt = timezone_calendar.session_open_et(et_now.date())
+            close_dt = timezone_calendar.session_close_et(et_now.date())
+            if open_dt <= et_now <= close_dt:
+                mins_to_close = (close_dt - et_now).total_seconds() / 60
+                force_close_hit = et_now >= timezone_calendar.eod_force_close_et(et_now.date())
+                no_entry_hit = et_now >= timezone_calendar.eod_no_entry_et(et_now.date())
 
-        if mins_to_close is not None and mins_to_close <= EOD_CLOSE_MINS:
-            await self._force_close_all_eod(mins_to_close)
+        if force_close_hit:
+            await self._force_close_all_eod(mins_to_close if mins_to_close is not None else 0.0)
             await self._run_daily_comparison_if_needed(regime, portfolio_value, account)
             return
 
         # ── 5c. Manage open positions (trailing stops, partials, stale) ──
         await self.position_mgr.manage_positions(regime)
 
+        # ── 5d. Macro freeze check (CPI/NFP/FOMC blackout window) ────────
+        frozen, freeze_reason = timezone_calendar.is_macro_freeze()
+        if frozen:
+            logger.info(f"[MACRO FREEZE] {freeze_reason}")
+            self.broadcast({"type": "macro_freeze", "reason": freeze_reason})
+            return
+
         # ── 6. Risk check ──────────────────────────────────────────
-        can_trade, reason = self.risk.can_trade(regime)
-        if not can_trade:
+        can_long, reason = self.risk.can_trade(regime)
+        can_short, _ = self.risk.can_short(regime)
+        daily_cap_ok = (
+            not hasattr(self.risk, "max_daily_trades")
+            or self.risk.daily_trades < self.risk.max_daily_trades(regime)
+        )
+        if not can_long and not (can_short and daily_cap_ok):
             logger.info(f"Risk block: {reason}")
             return
 
@@ -285,8 +365,8 @@ class TradingLoop:
                 logger.info(f"Pending buy orders blocking re-entry: {pending_buys}")
 
         # ── 7a. Block new entries near EOD ────────────────────────────────
-        if mins_to_close is not None and mins_to_close <= EOD_NO_ENTRY_MINS:
-            logger.info(f"[EOD] {mins_to_close:.0f}min to close — no new entries")
+        if no_entry_hit:
+            logger.info(f"[EOD] {(mins_to_close or 0):.0f}min to close — no new entries")
             return
 
         max_pos = self.risk.max_positions(regime, portfolio_value, reversal_day=self._reversal_active)
@@ -359,8 +439,13 @@ class TradingLoop:
         rev_tag = " REVERSAL" if self._reversal_active else ""
         logger.info(f"Scanning {len(candidates)}/{n_candidates} candidates (max_pos={max_pos}, regime={regime}, pv=${portfolio_value:,.0f}, high_grade={high_grade_mode}{rev_tag})")
 
-        can_trade, trade_reason = self.risk.can_trade(regime)
-        if not can_trade:
+        can_long, trade_reason = self.risk.can_trade(regime)
+        can_short, _ = self.risk.can_short(regime)
+        daily_cap_ok = (
+            not hasattr(self.risk, "max_daily_trades")
+            or self.risk.daily_trades < self.risk.max_daily_trades(regime)
+        )
+        if not can_long and not (can_short and daily_cap_ok):
             logger.info(f"Risk block: {trade_reason}")
             return
 
@@ -391,19 +476,40 @@ class TradingLoop:
             composite = md.get("composite_score", 0.5)
             md["ta_score"] = min(100, max(0, int(composite * 100)))
 
-            # Phase1 rocket: mechanical ORB/VWAP first — owns entry; Swarm veto only
+            # Mechanical pods first — owns entry (LONG or SHORT); TimeMachine + Swarm v2 + Bayesian gate
             mech = await find_mechanical_signal(ticker, self.data_broker, md, regime)
             if mech is not None:
+                mech_dir = (getattr(mech, "direction", "long") or "long").lower()
+                is_short_mech = mech_dir == "short"
+                if is_short_mech and not can_short:
+                    continue
+                if not is_short_mech and not can_long:
+                    continue
+
                 if ticker in self._brief_top_picks:
                     mech.confidence = min(0.95, mech.confidence + 0.03)
                 md["setup_type"] = mech.setup_type
                 md["ta_score"] = mech.ta_score
-                # Swarm veto-only for mechanical
+
+                tm = await timemachine.evaluate_signal_timemachine(self.data_broker, mech)
+                if tm.ok and not tm.passed:
+                    logger.info(
+                        f"[TM] REJECT {ticker} E[R]={tm.expected_r:+.2f} edge={tm.edge_pp:+.1%}"
+                    )
+                    continue
+                tm_dict = asdict(tm)
+                md["timemachine"] = tm_dict
+
+                side = "sell" if is_short_mech else "buy"
+                direction = "SHORT" if is_short_mech else "LONG"
+
+                # Swarm veto-only for mechanical (prefer pretrade_committee_v2)
                 vetoed = False
-                preset = self.preset_loader._presets.get("pretrade_committee_us")
-                if preset:
+                advice_or_none = None
+                preset = self._get_pretrade_preset()
+                if preset and self.swarm is not None:
                     try:
-                        advice = await self.swarm.run(
+                        advice_or_none = await self._run_swarm(
                             preset=preset,
                             inputs={
                                 "ticker": ticker,
@@ -415,38 +521,57 @@ class TradingLoop:
                                 "sector": md.get("sector", "unknown"),
                                 "days_to_earnings": md.get("days_to_earnings", 99),
                                 "setup_type": mech.setup_type,
+                                "direction": direction,
                             },
+                            timeout_seconds=6,
                         )
-                        if getattr(advice, "verdict", None) == "veto":
+                        if getattr(advice_or_none, "verdict", None) == "veto":
                             vetoed = True
                             logger.info(f"[MECH] Swarm VETO {ticker} {mech.setup_type}")
                     except Exception as e:
                         logger.warning(f"[MECH] Swarm veto check failed {ticker}: {e} — fail-open")
+
+                bayesian_dec = self._bayesian_decide(md, swarm_advice=advice_or_none, timemachine_res=tm)
+                bayesian_action = bayesian_dec.get("action", "proceed")
+                bayesian_posterior = float(bayesian_dec.get("posterior", mech.confidence) or 0.0)
+                if bayesian_action == "wait" or (
+                    bayesian_action == "reject" and bayesian_posterior < MECH_BAYESIAN_MIN
+                ):
+                    vetoed = True
+                    logger.info(
+                        f"[MECH] Bayesian BLOCK {ticker} action={bayesian_action} post={bayesian_posterior:.2f}"
+                    )
+
                 if not vetoed:
                     mechanical_results.append({
                         "decision": "APPROVE",
                         "ticker": ticker,
-                        "side": "buy",
-                        "direction": "LONG",
+                        "side": side,
+                        "direction": direction,
                         "plan": {
                             "entry_price": mech.entry_price,
                             "stop_loss": mech.stop_loss,
                             "take_profit": mech.take_profit,
                         },
                         "verdict": {"conviction_score": mech.confidence},
-                        "decision_id": f"mech_{mech.setup_type}",
+                        "decision_id": getattr(advice_or_none, "run_id", None) or f"mech_{mech.setup_type}",
                         "setup_type": mech.setup_type,
                         "mechanical": True,
+                        "bayesian_score": bayesian_posterior,
+                        "timemachine": tm_dict,
                         "md": md,
                     })
                     logger.info(
-                        f"[MECH] {mech.setup_type} signal {ticker} "
+                        f"[MECH] {mech.setup_type} ({direction}) signal {ticker} "
                         f"conf={mech.confidence:.2f} entry={mech.entry_price} sl={mech.stop_loss}"
                     )
                 continue  # mechanical path handled — skip invent queue
 
+            if not can_long:
+                continue
+
             # Invent path: Bayesian pre-filter then Swarm APPROVE
-            prelim_dec = self.bayesian.decide(md)
+            prelim_dec = self._bayesian_decide(md)
             min_post = 0.85 if high_grade_mode else 0.70
             if self._reversal_active:
                 min_post = max(min_post, MIN_REVERSAL_CONVICTION)
@@ -474,7 +599,7 @@ class TradingLoop:
         results = list(mechanical_results)
         if batch_payload:
             logger.info(f"Pre-filter passed {len(batch_payload)} invent candidates — sending to SwarmEngine")
-            preset = self.preset_loader._presets.get("pretrade_committee_us")
+            preset = self._get_pretrade_preset()
             if preset:
                 async def _eval_candidate(c_payload):
                     inputs = {
@@ -487,8 +612,8 @@ class TradingLoop:
                         "sector": c_payload["md"].get("sector", "unknown"),
                         "days_to_earnings": c_payload["md"].get("days_to_earnings", 99),
                     }
-                    advice = await self.swarm.run(preset=preset, inputs=inputs)
-                    dec = self.bayesian.decide(c_payload["md"], swarm_advice=advice)
+                    advice = await self._run_swarm(preset=preset, inputs=inputs, timeout_seconds=6)
+                    dec = self._bayesian_decide(c_payload["md"], swarm_advice=advice)
                     final_decision = "APPROVE" if dec.get("action") in ("proceed", "proceed_reduced") else "REJECT"
                     final_conviction = dec.get("posterior", 0.5)
                     return {
@@ -504,35 +629,48 @@ class TradingLoop:
                 invent = await asyncio.gather(*[_eval_candidate(c) for c in batch_payload], return_exceptions=True)
                 results.extend(r for r in invent if not isinstance(r, Exception))
             else:
-                logger.warning("Preset 'pretrade_committee_us' not found, skipping Swarm invent")
+                logger.warning("Preset 'pretrade_committee_v2'/'pretrade_committee_us' not found, skipping Swarm invent")
 
         self._last_scan_time = datetime.now(timezone.utc)
 
         # ── 11. Save logs + execute approved entries (capped per loop) ────
-        max_new = self.risk.max_new_per_loop(regime, reversal_day=self._reversal_active)
-        new_this_loop = 0
+        max_new_longs = self.risk.max_new_per_loop(regime, reversal_day=self._reversal_active)
+        max_new_shorts = (
+            self.risk.max_new_shorts_per_loop(regime)
+            if hasattr(self.risk, "max_new_shorts_per_loop")
+            else max_new_longs
+        )
+        new_longs_this_loop = 0
+        new_shorts_this_loop = 0
         for result in results:
             await self.db.agent_logs.insert_one({
                 **{k: v for k, v in result.items() if k != "md"},
                 "created_at": datetime.now(timezone.utc).isoformat(),
             })
             if result.get("decision") == "APPROVE":
-                if new_this_loop >= max_new:
-                    logger.info(f"Per-loop cap reached ({max_new} in {regime}) — deferring remaining approvals")
-                    break
+                is_short_res = result.get("side") == "sell"
+                if is_short_res:
+                    if new_shorts_this_loop >= max_new_shorts:
+                        logger.info(f"Per-loop short cap reached ({max_new_shorts} in {regime}) — deferring")
+                        continue
+                else:
+                    if new_longs_this_loop >= max_new_longs:
+                        logger.info(f"Per-loop cap reached ({max_new_longs} in {regime}) — deferring remaining approvals")
+                        continue
                 ticker = result["ticker"]
                 is_mech = bool(result.get("mechanical"))
                 conviction = result.get("verdict", {}).get("conviction_score", 0.7)
-                min_conv = self._min_long_conviction(ticker, regime, mechanical=is_mech)
-                if conviction < min_conv:
-                    logger.info(
-                        f"Entry BLOCKED for {ticker}: conviction {conviction:.2f} < min {min_conv:.2f}"
-                        f"{' (brief pick)' if ticker in self._brief_top_picks else ''}"
-                        f"{' [MECH]' if is_mech else ''}"
-                    )
-                    continue
-                if not self._passes_choppy_entry_gate(ticker, conviction, regime, mechanical=is_mech):
-                    continue
+                if not is_short_res:
+                    min_conv = self._min_long_conviction(ticker, regime, mechanical=is_mech)
+                    if conviction < min_conv:
+                        logger.info(
+                            f"Entry BLOCKED for {ticker}: conviction {conviction:.2f} < min {min_conv:.2f}"
+                            f"{' (brief pick)' if ticker in self._brief_top_picks else ''}"
+                            f"{' [MECH]' if is_mech else ''}"
+                        )
+                        continue
+                    if not self._passes_choppy_entry_gate(ticker, conviction, regime, mechanical=is_mech):
+                        continue
                 if not self.risk.can_add_position(regime, open_count, portfolio_value, reversal_day=self._reversal_active):
                     swap_ticker = result.get("ticker", "")
                     if conviction >= SWAP_MIN_CONVICTION:
@@ -614,7 +752,10 @@ class TradingLoop:
                 if executed:
                     open_count += 1
                     open_tickers.add(ticker)
-                    new_this_loop += 1
+                    if is_short_res:
+                        new_shorts_this_loop += 1
+                    else:
+                        new_longs_this_loop += 1
 
     async def _execute_entry(self, entry_data: dict, open_count: int, open_positions: list, portfolio_value: float, regime: str) -> bool:
         """Submit a market order + stop for an approved entry. Returns True if order placed."""
@@ -757,7 +898,22 @@ class TradingLoop:
             logger.info(f"Entry BLOCKED for {ticker}: position size 0 (px=${entry_price:.2f}, sl=${stop_loss:.2f}, conv={conviction:.2f}, {'short' if is_short else 'long'})")
             return False
 
-        order = await self.broker.submit_market_order(symbol=ticker, qty=size, side=side)
+        order = {}
+        submit_limit = getattr(self.broker, "submit_limit_order", None)
+        if callable(submit_limit) and entry_price > 0:
+            try:
+                collar_px = marketable_limit_price(side, entry_price)
+                order = await submit_limit(
+                    symbol=ticker,
+                    qty=size,
+                    side=side,
+                    limit_price=collar_px,
+                ) or {}
+            except Exception as e:
+                logger.warning(f"{ticker}: marketable limit order failed ({e}) — falling back to market order")
+                order = {}
+        if not order.get("id"):
+            order = await self.broker.submit_market_order(symbol=ticker, qty=size, side=side) or {}
         if not order.get("id"):
             return False
 
@@ -782,6 +938,8 @@ class TradingLoop:
             if stop_loss > 0 and stop_loss < entry_price:
                 stop_order = await self.broker.submit_stop_order(symbol=ticker, qty=size, stop_price=stop_loss)
 
+        atr_5m = float(md.get("atr", 0) or 0)
+        initial_risk = round(abs(entry_price - stop_loss), 4) if stop_loss > 0 else 0.0
         trade_doc = {
             "ticker": ticker,
             "direction": direction,
@@ -793,6 +951,8 @@ class TradingLoop:
             "shares": size,
             "stop_loss": stop_loss,
             "take_profit": take_profit,
+            "atr_5m": atr_5m,
+            "initial_risk": initial_risk,
             "regime": regime,
             "setup_type": result.get("setup_type") or md.get("setup_type", "neutral"),
             "mechanical": is_mech,
@@ -954,7 +1114,7 @@ class TradingLoop:
                 return
 
             # ── STEP 4: Swarm Evaluation (Parallel execution via Swarm Engine) ──
-            preset = self.preset_loader._presets.get("pretrade_committee_us")
+            preset = self._get_pretrade_preset()
             results = []
             if preset:
                 async def _eval_pm_candidate(c_payload):
@@ -968,10 +1128,10 @@ class TradingLoop:
                         "sector": c_payload["md"].get("sector", "unknown"),
                         "days_to_earnings": c_payload["md"].get("days_to_earnings", 99),
                     }
-                    advice = await self.swarm.run(preset=preset, inputs=inputs)
+                    advice = await self._run_swarm(preset=preset, inputs=inputs, timeout_seconds=6)
                     
                     # Merge SwarmAdvice into Bayesian prior
-                    dec = self.bayesian.decide(c_payload["md"], swarm_advice=advice)
+                    dec = self._bayesian_decide(c_payload["md"], swarm_advice=advice)
                     final_decision = "APPROVE" if dec.get("action") in ("proceed", "proceed_reduced") else "REJECT"
                     final_conviction = dec.get("posterior", 0.5)
                         
@@ -986,7 +1146,7 @@ class TradingLoop:
                 results = await asyncio.gather(*[_eval_pm_candidate(c) for c in batch_payload], return_exceptions=True)
                 results = [r for r in results if not isinstance(r, Exception)]
             else:
-                logger.warning("Preset 'pretrade_committee_us' not found, skipping Swarm evaluation")
+                logger.warning("Preset 'pretrade_committee_v2'/'pretrade_committee_us' not found, skipping Swarm evaluation")
 
             approved = []
             for result in results:
@@ -1281,6 +1441,70 @@ class TradingLoop:
         except Exception as e:
             logger.error(f"[EOD] Self-improvement review failed: {e}")
 
+        # Update Beta-Bayesian priors from today's closed trades & run postmortem_us once/day
+        closed_today = []
+        try:
+            today_prefix = trade_date.isoformat()
+            docs = await self.db.positions.find({"status": "closed"}, {"_id": 0}).to_list(500)
+            for doc in docs or []:
+                closed_at = str(doc.get("closed_at") or "")
+                parsed_closed = timezone_calendar.parse_ts(closed_at)
+                if closed_at.startswith(today_prefix) or (
+                    parsed_closed is not None and timezone_calendar.to_et(parsed_closed).date() == trade_date
+                ):
+                    closed_today.append(doc)
+        except Exception as e:
+            logger.warning(f"[EOD] Failed loading closed trades for Bayesian update: {e}")
+
+        for doc in closed_today:
+            try:
+                setup_type = str(doc.get("setup_type") or "neutral")
+                pos_regime = str(doc.get("regime") or regime or "neutral")
+                pnl = float(doc.get("realized_pnl") if doc.get("realized_pnl") is not None else (doc.get("unrealized_pnl") or 0.0))
+                won = pnl > 0
+                created_dt = timezone_calendar.parse_ts(doc.get("created_at"))
+                tb = time_bucket_for(created_dt) if created_dt else time_bucket_for()
+                risk = float(doc.get("initial_risk") or 0.0)
+                shares = abs(float(doc.get("shares") or doc.get("qty") or 0.0))
+                realized_r = (pnl / (risk * shares)) if (risk > 0 and shares > 0) else 0.0
+                if hasattr(self.bayesian, "record_outcome"):
+                    self.bayesian.record_outcome(
+                        setup_type, won=won, regime=pos_regime, time_bucket=tb, realized_r=realized_r,
+                    )
+                if hasattr(self.bayesian, "save_prior"):
+                    await self.bayesian.save_prior(self.db, setup_type, regime=pos_regime, time_bucket=tb)
+            except Exception as e:
+                logger.warning(f"[EOD] Bayesian prior update failed for {doc.get('ticker')}: {e}")
+
+        if closed_today and self.swarm is not None:
+            try:
+                pm_presets = getattr(self.preset_loader, "_presets", None)
+                pm_preset = (
+                    pm_presets.get("postmortem_us")
+                    if isinstance(pm_presets, dict)
+                    else (self.preset_loader.get("postmortem_us") if hasattr(self.preset_loader, "get") else None)
+                )
+                if pm_preset:
+                    tickers_str = ", ".join(str(d.get("ticker", "?")) for d in closed_today[:10])
+                    summary_rows = [
+                        {
+                            "ticker": d.get("ticker"),
+                            "direction": d.get("direction", "LONG"),
+                            "setup_type": d.get("setup_type", "neutral"),
+                            "regime": d.get("regime", regime),
+                            "realized_pnl": d.get("realized_pnl", 0),
+                            "close_reason": d.get("close_reason", ""),
+                        }
+                        for d in closed_today[:20]
+                    ]
+                    await self._run_swarm(
+                        preset=pm_preset,
+                        inputs={"ticker": tickers_str, "trade_data": json.dumps(summary_rows)},
+                        timeout_seconds=15,
+                    )
+            except Exception as e:
+                logger.warning(f"[EOD] postmortem_us swarm failed: {e}")
+
     async def _force_close_all_eod(self, mins_to_close: float):
         """Force-close all open positions every cycle in the EOD window until flat."""
         positions = await self.broker.get_positions()
@@ -1379,6 +1603,7 @@ class TradingLoop:
 
         # Mark closed positions and record realized PnL
         open_db_positions = await self.db.positions.find({"status": "open"}).to_list(None)
+        today_et = timezone_calendar.now_et().date()
         for db_pos in open_db_positions:
             if db_pos["ticker"] not in alpaca_symbols:
                 await self.db.positions.update_one(
@@ -1389,6 +1614,10 @@ class TradingLoop:
                         "realized_pnl": round(db_pos.get("unrealized_pnl", 0), 2)
                     }}
                 )
+                created_dt = timezone_calendar.parse_ts(db_pos.get("created_at"))
+                if created_dt and timezone_calendar.to_et(created_dt).date() == today_et:
+                    if hasattr(self.risk, "record_day_trade"):
+                        self.risk.record_day_trade()
 
         self.broadcast({
             "type": "position_update",

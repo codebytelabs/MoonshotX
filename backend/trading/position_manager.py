@@ -1,4 +1,5 @@
 """Position manager — trailing stops, partial profits, stop tightening, stale exits."""
+import inspect
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional
@@ -157,15 +158,41 @@ class PositionManager:
     ) -> dict:
         entry_time = datetime.now(timezone.utc)
         entry_regime = regime
-        db_pos = await self.db.positions.find_one(
-            {"ticker": symbol, "status": "open"},
-            sort=[("created_at", -1)],
-        )
+        stop_loss = 0.0
+        take_profit = 0.0
+        atr_5m = 0.0
+        setup_type = "neutral"
+
+        db_pos = None
+        try:
+            res = self.db.positions.find_one(
+                {"ticker": symbol, "status": "open"},
+                sort=[("created_at", -1)],
+            )
+            if inspect.isawaitable(res):
+                res = await res
+            if isinstance(res, dict):
+                db_pos = res
+        except Exception:
+            db_pos = None
+
         if db_pos:
             parsed = self._parse_ts(db_pos.get("created_at", ""))
             if parsed:
                 entry_time = parsed
             entry_regime = db_pos.get("regime", regime)
+            stop_loss = float(db_pos.get("stop_loss") or 0.0)
+            take_profit = float(db_pos.get("take_profit") or 0.0)
+            atr_5m = float(db_pos.get("atr_5m") or 0.0)
+            setup_type = str(db_pos.get("setup_type") or "neutral")
+
+        valid_stop = (
+            entry_price > 0
+            and stop_loss > 0
+            and ((is_short and stop_loss > entry_price) or (not is_short and stop_loss < entry_price))
+        )
+        initial_risk = abs(entry_price - stop_loss) if valid_stop else 0.0
+
         return {
             "high_watermark": current_price,
             "low_watermark": current_price,
@@ -177,7 +204,40 @@ class PositionManager:
             "stop_order_id": None,
             "breakeven_set": False,
             "is_short": is_short,
+            "stop_loss": stop_loss,
+            "take_profit": take_profit,
+            "initial_risk": initial_risk,
+            "atr_5m": atr_5m,
+            "setup_type": setup_type,
+            "r_partials_taken": [],
+            "current_r": 0.0,
         }
+
+    def get_tracking_snapshot(self) -> dict:
+        """Return live R-multiple and stop state snapshot for all tracked positions."""
+        snapshot = {}
+        for symbol, t in self._tracking.items():
+            entry = t["entry_price"]
+            risk = float(t.get("initial_risk", 0.0) or 0.0)
+            is_short = t.get("is_short", False)
+            if risk > 0:
+                sign = -1.0 if is_short else 1.0
+                target_1r = round(entry + sign * risk, 2)
+                target_2r = round(entry + sign * 2.0 * risk, 2)
+            else:
+                target_1r = 0.0
+                target_2r = 0.0
+            snapshot[symbol] = {
+                "current_r": t.get("current_r", 0.0),
+                "initial_risk": risk,
+                "target_1r": target_1r,
+                "target_2r": target_2r,
+                "stop_loss": t.get("stop_loss", 0.0),
+                "trailing_active": t.get("trailing_active", False),
+                "breakeven_set": t.get("breakeven_set", False),
+                "setup_type": t.get("setup_type", "neutral"),
+            }
+        return snapshot
 
     async def _is_overnight_carry(self, symbol: str) -> bool:
         """True if position was opened before today's regular session open."""
@@ -376,6 +436,17 @@ class PositionManager:
             track = self._tracking[symbol]
             track["is_short"] = is_short  # keep in sync with live Alpaca position
 
+            initial_risk = float(track.get("initial_risk", 0.0) or 0.0)
+            if initial_risk > 0:
+                if is_short:
+                    raw_r = (entry_price - current_price) / initial_risk
+                else:
+                    raw_r = (current_price - entry_price) / initial_risk
+                track["current_r"] = round(raw_r, 2)
+            else:
+                raw_r = 0.0
+                track["current_r"] = 0.0
+
             # Update watermarks
             if current_price > track["high_watermark"]:
                 track["high_watermark"] = current_price
@@ -425,21 +496,27 @@ class PositionManager:
                     actions_taken.append({"symbol": symbol, "action": "regime_exit", "detail": action})
                     continue
 
-            # ── 2. Trailing stop logic ────────────────────────────────
-            trail_action = await self._manage_trailing_stop(symbol, current_price, entry_price, qty, track, pnl_pct, is_short)
-            if trail_action:
-                actions_taken.append(trail_action)
+            if initial_risk > 0:
+                r_actions = await self._manage_r_exits(
+                    symbol, current_price, entry_price, qty, track, raw_r, initial_risk, is_short,
+                )
+                actions_taken.extend(r_actions)
+            else:
+                # ── 2. Trailing stop logic (legacy % fallback) ────────
+                trail_action = await self._manage_trailing_stop(symbol, current_price, entry_price, qty, track, pnl_pct, is_short)
+                if trail_action:
+                    actions_taken.append(trail_action)
 
-            # ── 3. Breakeven stop ─────────────────────────────────────
-            if not track["breakeven_set"] and pnl_pct >= BREAKEVEN_ACTIVATE_PCT:
-                be_action = await self._set_breakeven_stop(symbol, entry_price, qty, track, is_short)
-                if be_action:
-                    actions_taken.append(be_action)
+                # ── 3. Breakeven stop (legacy % fallback) ─────────────
+                if not track["breakeven_set"] and pnl_pct >= BREAKEVEN_ACTIVATE_PCT:
+                    be_action = await self._set_breakeven_stop(symbol, entry_price, qty, track, is_short)
+                    if be_action:
+                        actions_taken.append(be_action)
 
-            # ── 4. Partial profit taking ──────────────────────────────
-            partial_action = await self._check_partial_profit(symbol, current_price, entry_price, qty, track, pnl_pct, is_short)
-            if partial_action:
-                actions_taken.append(partial_action)
+                # ── 4. Partial profit taking (legacy % fallback) ──────
+                partial_action = await self._check_partial_profit(symbol, current_price, entry_price, qty, track, pnl_pct, is_short)
+                if partial_action:
+                    actions_taken.append(partial_action)
 
             # ── 5. Stale position check (regime-adaptive) ────────────────
             stale_action = self._check_stale(symbol, pnl_pct, track, regime_stale_hrs)
@@ -460,6 +537,145 @@ class PositionManager:
                 "actions": actions_taken,
                 "ts": datetime.now(timezone.utc).isoformat(),
             })
+
+    async def _manage_r_exits(
+        self,
+        symbol: str,
+        current_price: float,
+        entry_price: float,
+        qty: int,
+        track: dict,
+        current_r: float,
+        initial_risk: float,
+        is_short: bool,
+    ) -> List[dict]:
+        """R-multiple partial ladder + breakeven (+0.15R) + ATR trailing stop."""
+        actions: List[dict] = []
+        r_taken = track.setdefault("r_partials_taken", [])
+        remaining_qty = qty
+        close_side = "buy" if is_short else "sell"
+        stop_side = "buy" if is_short else "sell"
+        be_price = round(
+            entry_price - 0.15 * initial_risk if is_short else entry_price + 0.15 * initial_risk,
+            2,
+        )
+        atr_5m = float(track.get("atr_5m", 0.0) or 0.0)
+        stop_cancelled_for_partial = False
+
+        for r_level in (1.0, 2.0):
+            if r_level in r_taken:
+                continue
+            if current_r < r_level:
+                break
+
+            cover_qty = max(1, int(remaining_qty / 3))
+            if cover_qty >= remaining_qty:
+                cover_qty = remaining_qty - 1
+
+            r_taken.append(r_level)
+
+            if cover_qty > 0:
+                existing_stop_id = track.get("stop_order_id")
+                if existing_stop_id:
+                    await self.broker.cancel_order(existing_stop_id)
+                    track["stop_order_id"] = None
+                    stop_cancelled_for_partial = True
+
+                order = await self.broker.partial_close(symbol, cover_qty, side=close_side)
+                if order and order.get("id"):
+                    remaining_qty -= cover_qty
+                    profit = round(
+                        ((entry_price - current_price) if is_short else (current_price - entry_price)) * cover_qty,
+                        2,
+                    )
+                    action_label = "partial_cover_r" if is_short else "partial_profit_r"
+                    logger.info(
+                        f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: {action_label} @ {r_level:.1f}R — "
+                        f"{'covered' if is_short else 'sold'} {cover_qty} shares (${profit:+.2f})"
+                    )
+                    actions.append({
+                        "symbol": symbol,
+                        "action": action_label,
+                        "threshold": f"{r_level:.1f}R",
+                        "covered_qty": cover_qty,
+                        "profit": profit,
+                    })
+
+            if r_level == 1.0:
+                track["breakeven_set"] = True
+
+        if current_r < 1.0 or remaining_qty <= 0:
+            return actions
+
+        if not track.get("breakeven_set"):
+            track["breakeven_set"] = True
+
+        if atr_5m > 0:
+            mult = 1.0 if 2.0 in r_taken else 1.5
+            if is_short:
+                lwm = track["low_watermark"]
+                raw_stop = round(lwm + mult * atr_5m, 2)
+                trail_stop = min(raw_stop, be_price)
+                if track.get("trailing_active") and track.get("stop_loss", 0.0) > 0:
+                    trail_stop = min(trail_stop, track["stop_loss"])
+            else:
+                hwm = track["high_watermark"]
+                raw_stop = round(hwm - mult * atr_5m, 2)
+                trail_stop = max(raw_stop, be_price)
+                if track.get("trailing_active") and track.get("stop_loss", 0.0) > 0:
+                    trail_stop = max(trail_stop, track["stop_loss"])
+
+            was_active = track.get("trailing_active", False)
+            should_submit = (
+                not was_active
+                or stop_cancelled_for_partial
+                or trail_stop != track.get("stop_loss")
+            )
+            if should_submit:
+                if track.get("stop_order_id"):
+                    await self.broker.cancel_order(track["stop_order_id"])
+                    track["stop_order_id"] = None
+                elif not stop_cancelled_for_partial:
+                    await self._cancel_existing_stops(symbol)
+
+                order = await self.broker.submit_stop_order(symbol, remaining_qty, trail_stop, side=stop_side)
+                if order and order.get("id"):
+                    track["trailing_active"] = True
+                    track["stop_order_id"] = order["id"]
+                    track["stop_loss"] = trail_stop
+                    action_name = "atr_trail_updated" if was_active else "atr_trail_activated"
+                    logger.info(
+                        f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: {action_name} @ ${trail_stop:.2f} "
+                        f"(mult={mult:.1f}x atr={atr_5m:.2f}, be=${be_price:.2f})"
+                    )
+                    actions.append({
+                        "symbol": symbol,
+                        "action": action_name,
+                        "stop": trail_stop,
+                        "atr_mult": mult,
+                    })
+        else:
+            if stop_cancelled_for_partial or track.get("stop_loss") != be_price:
+                if track.get("stop_order_id"):
+                    await self.broker.cancel_order(track["stop_order_id"])
+                    track["stop_order_id"] = None
+                elif not stop_cancelled_for_partial:
+                    await self._cancel_existing_stops(symbol)
+
+                order = await self.broker.submit_stop_order(symbol, remaining_qty, be_price, side=stop_side)
+                if order and order.get("id"):
+                    track["stop_order_id"] = order["id"]
+                    track["stop_loss"] = be_price
+                    logger.info(
+                        f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: R-breakeven stop @ ${be_price:.2f}"
+                    )
+                    actions.append({
+                        "symbol": symbol,
+                        "action": "breakeven_stop_r",
+                        "stop": be_price,
+                    })
+
+        return actions
 
     def _check_regime_exit(self, symbol: str, current_regime: str, track: dict, pnl_pct: float) -> Optional[str]:
         """Close if regime jumped severely since entry."""

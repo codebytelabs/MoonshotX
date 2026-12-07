@@ -23,6 +23,10 @@ logger = logging.getLogger("moonshotx.hybrid_regime")
 _TECH_CACHE: Dict = {"regime": "neutral", "updated_at": None, "data": {}}
 _TECH_TTL_SECONDS = 600  # 10 minutes (200-SMA changes slowly)
 
+_BREADTH_CACHE: Dict = {"updated_at": None, "data": {}}
+_BREADTH_TTL_SECONDS = 600
+_BREADTH_NEUTRAL = {"rsp_vs_spy_pct": 0.0, "sector_advance_ratio": 0.5}
+
 # ── Regime severity ordering (shared across sentiment + technical) ────────────
 REGIME_SEVERITY = {
     "bull": 0,
@@ -141,6 +145,38 @@ def _fetch_technical_data() -> dict:
     }
 
 
+def _fetch_breadth_overlay() -> dict:
+    """Compute RSP-vs-SPY relative return (%) and sector advance ratio over 1mo daily bars."""
+    returns: Dict[str, float] = {}
+    for sym in ("RSP", "SPY", "XLF", "XLK", "XLE", "XLP"):
+        try:
+            hist = yf.Ticker(sym).history(period="1mo", interval="1d")
+            if hist is not None and not hist.empty and len(hist) >= 2:
+                start_px = float(hist["Close"].iloc[0])
+                end_px = float(hist["Close"].iloc[-1])
+                if start_px > 0:
+                    returns[sym] = ((end_px - start_px) / start_px) * 100.0
+        except Exception as e:
+            logger.debug(f"Breadth overlay fetch failed for {sym}: {e}")
+
+    if "RSP" in returns and "SPY" in returns:
+        rsp_vs_spy_pct = round(returns["RSP"] - returns["SPY"], 2)
+    else:
+        rsp_vs_spy_pct = 0.0
+
+    sector_rets = [returns[s] for s in ("XLF", "XLK", "XLE", "XLP") if s in returns]
+    if sector_rets:
+        advancing = sum(1 for r in sector_rets if r > 0)
+        sector_advance_ratio = round(advancing / len(sector_rets), 2)
+    else:
+        sector_advance_ratio = 0.5
+
+    return {
+        "rsp_vs_spy_pct": float(rsp_vs_spy_pct),
+        "sector_advance_ratio": float(sector_advance_ratio),
+    }
+
+
 # ── Ensemble logic ──────────────────────────────────────────────────────────
 
 def _ensemble_regime(sentiment_regime: str, tech_regime: str) -> tuple[str, float]:
@@ -208,12 +244,13 @@ class HybridRegimeManager:
         - ensemble_confidence: how much the two sources agree
         - tech_data: full technical indicator snapshot
         """
-        # Fetch both in parallel
+        # Fetch all in parallel
         sentiment_task = self._sentiment_mgr.get_current()
         tech_task = self._fetch_technical()
+        breadth_task = self._fetch_breadth()
 
-        sentiment_data, tech_data = await asyncio.gather(
-            sentiment_task, tech_task, return_exceptions=True,
+        sentiment_data, tech_data, breadth_data = await asyncio.gather(
+            sentiment_task, tech_task, breadth_task, return_exceptions=True,
         )
 
         # Handle failures gracefully
@@ -221,6 +258,8 @@ class HybridRegimeManager:
             sentiment_data = {"regime": "neutral"}
         if isinstance(tech_data, Exception) or not tech_data or tech_data.get("error"):
             tech_data = {"tech_regime": "neutral", "error": "unavailable"}
+        if isinstance(breadth_data, Exception) or not isinstance(breadth_data, dict):
+            breadth_data = dict(_BREADTH_NEUTRAL)
 
         sentiment_regime = sentiment_data.get("regime", "neutral")
         tech_regime = tech_data.get("tech_regime", "neutral")
@@ -248,6 +287,7 @@ class HybridRegimeManager:
             "tech_regime": tech_regime,
             "ensemble_confidence": confidence,
             "tech_data": tech_data,
+            "breadth_data": breadth_data,
         }
 
         if sentiment_regime != tech_regime:
@@ -279,6 +319,27 @@ class HybridRegimeManager:
         except Exception as e:
             logger.error(f"Technical regime fetch error: {e}")
             return _TECH_CACHE.get("data", {"tech_regime": "neutral", "error": str(e)})
+
+    async def _fetch_breadth(self) -> dict:
+        """Fetch breadth overlay with caching and neutral fallback."""
+        now = datetime.now(timezone.utc)
+        if (
+            _BREADTH_CACHE["updated_at"] is not None
+            and (now - _BREADTH_CACHE["updated_at"]).total_seconds() < _BREADTH_TTL_SECONDS
+            and _BREADTH_CACHE["data"]
+        ):
+            return dict(_BREADTH_CACHE["data"])
+
+        try:
+            data = await asyncio.wait_for(asyncio.to_thread(_fetch_breadth_overlay), timeout=4.0)
+            if isinstance(data, dict) and "rsp_vs_spy_pct" in data and "sector_advance_ratio" in data:
+                _BREADTH_CACHE["data"] = dict(data)
+                _BREADTH_CACHE["updated_at"] = now
+                return data
+        except Exception as e:
+            logger.warning(f"Breadth overlay fetch error: {e}")
+
+        return dict(_BREADTH_NEUTRAL)
 
     def regime_allows_longs(self, regime: str) -> bool:
         return regime in ("bull", "neutral", "fear")

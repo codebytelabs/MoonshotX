@@ -1,0 +1,108 @@
+name: "pretrade_committee_v2"
+title: "Pre-trade Committee v2 (Adversarial US Equities)"
+description: "Parallel adversarial bull/bear/news evaluation synthesized by a Chief Risk Officer."
+agents:
+  - id: "bull_tape_agent"
+    role: "Bull Tape & Momentum Analyst"
+    max_iterations: 2
+    system_prompt: "You are an adversarial Bull Tape Analyst for US Equities. Build the strongest data-grounded long/bull case using price action, multi-factor setup quality, and tape momentum. Never fabricate numbers."
+    skills:
+      - "multi-factor-us"
+      - "anti-hallucination"
+  - id: "bear_trap_agent"
+    role: "Bear Trap & Regime Stress Analyst"
+    max_iterations: 2
+    system_prompt: "You are an adversarial Bear Trap Analyst for US Equities. Steelman the strongest counter-thesis: bull/bear traps, regime stress, liquidity gaps, failed breakouts, and asymmetric downside risks."
+    skills:
+      - "regime-stress-us"
+      - "anti-hallucination"
+  - id: "news_sentinel_agent"
+    role: "8-K & Earnings Catalyst Sentinel"
+    max_iterations: 2
+    system_prompt: "You are the News & Event Sentinel for US Equities. Check earnings proximity, binary event risk, 8-K/catalyst overhang, and whether event volatility invalidates the setup."
+    skills:
+      - "earnings-window"
+      - "anti-hallucination"
+  - id: "cro_synthesizer"
+    role: "Chief Risk Officer & Synthesizer"
+    max_iterations: 2
+    system_prompt: "You are the Chief Risk Officer for US Equities. Weigh the parallel bull tape, bear trap, and news/earnings sentinel reports, resolve conflicts strictly, and output ONLY a valid JSON block matching SwarmAdvice."
+    skills:
+      - "anti-hallucination"
+      - "multi-factor-us"
+      - "regime-stress-us"
+      - "earnings-window"
+tasks:
+  - id: "bull_tape"
+    agent_id: "bull_tape_agent"
+    timeout_ms: 2500
+    prompt_template: |
+      Evaluate the strongest bull/tape case for {ticker} at {price}.
+      Regime: {regime} (Confidence: {regime_confidence})
+      Setup Conviction: {conviction}
+      ATR Pct: {atr_pct}
+      Sector: {sector}
+      Days to Earnings: {days_to_earnings}
+      Summarize key bull catalysts, tape structure, and upside invalidation triggers concisely.
+  - id: "bear_trap"
+    agent_id: "bear_trap_agent"
+    timeout_ms: 2500
+    prompt_template: |
+      Evaluate the strongest adversarial bear/trap case for {ticker} at {price}.
+      Regime: {regime} (Confidence: {regime_confidence})
+      Setup Conviction: {conviction}
+      ATR Pct: {atr_pct}
+      Sector: {sector}
+      Days to Earnings: {days_to_earnings}
+      Identify hidden trap risks, regime stress, and primary failure modes concisely.
+  - id: "news_8k"
+    agent_id: "news_sentinel_agent"
+    timeout_ms: 2500
+    prompt_template: |
+      Evaluate earnings window and 8-K/news event risks for {ticker} at {price}.
+      Regime: {regime}
+      Sector: {sector}
+      Days to Earnings: {days_to_earnings}
+      Flag any imminent earnings blackout, catalyst overhang, or binary gap risk concisely.
+  - id: "risk_decision"
+    agent_id: "cro_synthesizer"
+    depends_on:
+      - "bull_tape"
+      - "bear_trap"
+      - "news_8k"
+    input_from:
+      bull_case: "bull_tape"
+      bear_case: "bear_trap"
+      news_check: "news_8k"
+    timeout_ms: 1500
+    prompt_template: |
+      Synthesize the adversarial pre-trade committee reports for {ticker} at {price} (Regime: {regime}, Conviction: {conviction}):
+
+      [BULL TAPE]
+      {bull_case}
+
+      [BEAR TRAP]
+      {bear_case}
+
+      [NEWS / 8-K CHECK]
+      {news_check}
+
+      Output a strict JSON block matching this EXACT SwarmAdvice schema:
+      ```json
+      {
+        "verdict": "proceed" | "proceed_reduced" | "veto" | "wait",
+        "confidence_adjust": 0.0,
+        "conviction": "high" | "medium" | "low",
+        "thesis_long": "Bull case summary...",
+        "thesis_short": "Bear case summary...",
+        "risk_gates_triggered": [],
+        "scenarios": [
+          {"label": "base", "probability": 0.6, "outcome": "..."},
+          {"label": "bull", "probability": 0.25, "outcome": "..."},
+          {"label": "bear", "probability": 0.15, "outcome": "..."}
+        ],
+        "citations": []
+      }
+      ```
+outputs:
+  advice_schema_version: 2

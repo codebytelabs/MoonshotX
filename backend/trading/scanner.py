@@ -1,11 +1,15 @@
 """Universe scanner — self-updating universe with momentum & volume discovery."""
 import asyncio
 import logging
-from typing import List, Dict, Optional
-import pandas as pd
+import math
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional
+
 import numpy as np
+import pandas as pd
+import requests
 import yfinance as yf
-from datetime import datetime, timezone
 
 logger = logging.getLogger("moonshotx.scanner")
 
@@ -75,6 +79,179 @@ _SCORE_CACHE: Dict = {}
 _SCORE_CACHE_TTL = 600           # rank cache: 10 min (per-cycle scan results)
 _DISCOVERY_CACHE: Dict = {}
 _DISCOVERY_TTL = 900             # universe discovery refresh: 15 min
+_NASDAQ_UNIVERSE_CACHE: Dict = {}
+_NASDAQ_UNIVERSE_TTL = 86400     # Nasdaq Trader directory cache: 24h
+
+_NASDAQ_SYMDIR_BASE = "https://www.nasdaqtrader.com/dynamic/SymDir"
+_COMMON_SYMBOL_RE = re.compile(r"^[A-Z]{1,5}(?:\.[A-Z])?$")
+_REJECT_DOT_SUFFIXES = {"U", "W", "R"}
+_REJECT_5CHAR_SUFFIXES = ("W", "U", "R")
+_REJECT_NAME_RE = re.compile(
+    r"\b(?:warrants?|rights?|units?|notes?|etns?|debentures?|nextshares|preferred|test\s+issue)\b",
+    re.IGNORECASE,
+)
+_ETF_NAME_RE = re.compile(r"\b(?:etf|exchange[\s-]+traded\s+fund)\b", re.IGNORECASE)
+
+
+def filter_nasdaq_symbol(
+    sym: str,
+    name: str = "",
+    is_etf: bool = False,
+    is_test: bool = False,
+) -> bool:
+    """6-rule Nasdaq Trader common-stock hygiene filter."""
+    if not isinstance(sym, str):
+        return False
+    raw_sym = sym.strip().upper()
+    if not raw_sym:
+        return False
+    name_str = name or ""
+
+    # 1. Reject test issues
+    if is_test or "test issue" in name_str.lower():
+        return False
+
+    # 2. Reject ETFs
+    if is_etf or raw_sym in _LEVERAGED_ETFS or _ETF_NAME_RE.search(name_str):
+        return False
+
+    # 3. Reject NextShares
+    if "nextshares" in name_str.lower():
+        return False
+
+    # 4. Reject preferreds ($), .U/.W/.R dot suffixes, and 5-char W/U/R suffixes
+    if "$" in raw_sym:
+        return False
+    if "." in raw_sym:
+        parts = raw_sym.split(".")
+        if len(parts) != 2 or parts[1] in _REJECT_DOT_SUFFIXES:
+            return False
+    elif len(raw_sym) == 5 and raw_sym.endswith(_REJECT_5CHAR_SUFFIXES):
+        return False
+
+    # 5. Reject warrants, SPAC units, notes, ETNs, debentures, preferreds in name
+    if name_str and _REJECT_NAME_RE.search(name_str):
+        return False
+
+    # 6. Keep clean US common stocks / ADRs (1-5 letters or class dot e.g. BRK.B)
+    if raw_sym in _BLOCKED_TICKERS:
+        return False
+    return bool(_COMMON_SYMBOL_RE.match(raw_sym))
+
+
+def _parse_nasdaq_symdir(text: str) -> List[str]:
+    """Parse pipe-delimited nasdaqlisted.txt / otherlisted.txt text into clean symbols."""
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.startswith("File Creation Time:")]
+    if len(lines) < 2:
+        return []
+    headers = [h.strip() for h in lines[0].split("|")]
+    idx = {h: i for i, h in enumerate(headers)}
+    sym_idx = idx.get("Symbol", idx.get("ACT Symbol", 0))
+    name_idx = idx.get("Security Name")
+    etf_idx = idx.get("ETF")
+    test_idx = idx.get("Test Issue")
+    next_idx = idx.get("NextShares")
+
+    symbols: List[str] = []
+    for line in lines[1:]:
+        cols = line.split("|")
+        if len(cols) <= sym_idx:
+            continue
+        sym = cols[sym_idx].strip().upper()
+        name = cols[name_idx].strip() if name_idx is not None and name_idx < len(cols) else ""
+        is_etf = etf_idx is not None and etf_idx < len(cols) and cols[etf_idx].strip().upper() == "Y"
+        is_test = test_idx is not None and test_idx < len(cols) and cols[test_idx].strip().upper() == "Y"
+        is_next = next_idx is not None and next_idx < len(cols) and cols[next_idx].strip().upper() == "Y"
+        if is_next:
+            continue
+        if filter_nasdaq_symbol(sym, name=name, is_etf=is_etf, is_test=is_test):
+            symbols.append(sym)
+    return symbols
+
+
+def fetch_nasdaq_clean_universe(timeout: float = 5.0) -> list[str]:
+    """Fetch & cache (24h) clean US common-stock universe from Nasdaq Trader SymDir."""
+    now = datetime.now(timezone.utc)
+    cached = _NASDAQ_UNIVERSE_CACHE.get("data")
+    updated_at = _NASDAQ_UNIVERSE_CACHE.get("updated_at")
+    if cached and updated_at and (now - updated_at).total_seconds() < _NASDAQ_UNIVERSE_TTL:
+        return list(cached)
+
+    try:
+        nasdaq_resp = requests.get(f"{_NASDAQ_SYMDIR_BASE}/nasdaqlisted.txt", timeout=timeout)
+        nasdaq_resp.raise_for_status()
+        other_resp = requests.get(f"{_NASDAQ_SYMDIR_BASE}/otherlisted.txt", timeout=timeout)
+        other_resp.raise_for_status()
+
+        combined = set(_parse_nasdaq_symdir(nasdaq_resp.text))
+        combined.update(_parse_nasdaq_symdir(other_resp.text))
+        if not combined:
+            return list(BROAD_WATCHLIST)
+
+        clean = sorted(combined)
+        _NASDAQ_UNIVERSE_CACHE["data"] = clean
+        _NASDAQ_UNIVERSE_CACHE["updated_at"] = now
+        return list(clean)
+    except Exception as e:
+        logger.warning(f"Nasdaq SymDir fetch failed, falling back to BROAD_WATCHLIST: {e}")
+        return list(BROAD_WATCHLIST)
+
+
+def classify_daily_setup(hist: pd.DataFrame) -> str:
+    """Classify daily price-action setup into one of 5 setup types."""
+    if hist is None or not isinstance(hist, pd.DataFrame) or hist.empty or "Close" not in hist.columns:
+        return "none"
+    if len(hist) < 20:
+        return "none"
+
+    close = hist["Close"].astype(float)
+    high = hist["High"].astype(float) if "High" in hist.columns else close
+
+    c_now = float(close.iloc[-1])
+    c_prev = float(close.iloc[-2])
+    if any(math.isnan(v) or math.isinf(v) for v in (c_now, c_prev)) or c_prev <= 0:
+        return "none"
+
+    prior_high_20 = float(high.iloc[-20:-1].max())
+    ma20 = float(close.iloc[-20:].mean())
+    prev_ma20 = float(close.iloc[-21:-1].mean()) if len(close) >= 21 else ma20
+
+    # 1. 20-day breakout
+    if not math.isnan(prior_high_20) and c_now > prior_high_20 and c_now > c_prev:
+        return "breakout_20d"
+
+    # 2. Reclaim of 20-day moving average
+    if not math.isnan(ma20) and not math.isnan(prev_ma20) and c_prev <= prev_ma20 and c_now > ma20:
+        return "reclaim_ma20"
+
+    # 3. Bull flag: strong prior impulse + tight shallow pullback holding above MA20
+    recent_peak = float(high.iloc[-8:-1].max())
+    base_low = float(close.iloc[-20:-5].min())
+    if base_low > 0 and recent_peak > 0 and not math.isnan(ma20):
+        impulse = (recent_peak - base_low) / base_low
+        pullback = (c_now - recent_peak) / recent_peak
+        daily_chg = abs(c_now - c_prev) / c_prev
+        if impulse >= 0.08 and -0.06 <= pullback <= 0.0 and c_now >= ma20 and daily_chg < 0.03:
+            return "bull_flag"
+
+    # 4. Oversold bounce: RSI <= 38 (or prev <= 32) turning up while below MA20
+    delta = close.diff()
+    gain = delta.clip(lower=0.0).rolling(14).mean()
+    loss = (-delta.clip(upper=0.0)).rolling(14).mean()
+    rs = gain / (loss + 1e-9)
+    rsi_series = 100.0 - (100.0 / (1.0 + rs))
+    rsi_now = float(rsi_series.iloc[-1])
+    rsi_prev = float(rsi_series.iloc[-2])
+    if (
+        not math.isnan(rsi_now)
+        and not math.isnan(rsi_prev)
+        and (rsi_now <= 38.0 or rsi_prev <= 32.0)
+        and c_now > c_prev
+        and (math.isnan(ma20) or c_now < ma20)
+    ):
+        return "oversold_bounce"
+
+    return "none"
 
 
 def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
@@ -116,7 +293,6 @@ def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
         gap_pct = float((close.iloc[-1] - close.iloc[-2]) / close.iloc[-2]) if len(close) >= 2 else 0.0
 
         # Sanitize NaN/Inf
-        import math
         def _safe(v, default=0.0):
             return default if (isinstance(v, float) and (math.isnan(v) or math.isinf(v))) else v
 
@@ -187,6 +363,7 @@ def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
             "atr_ok": atr_ok,
             "bayesian_score": bayesian_score,
             "composite_score": composite,
+            "daily_setup": classify_daily_setup(hist),
             "source": "scan",
             "error": None,
         }

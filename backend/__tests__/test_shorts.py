@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 def make_alpaca(bars=None, position_side="short"):
     alpaca = MagicMock()
+    alpaca.submit_limit_order = None
     alpaca.submit_market_order = AsyncMock(return_value={"id": "order-123"})
     alpaca.submit_stop_order = AsyncMock(return_value={"id": "stop-456"})
     alpaca.get_orders_for_symbol = AsyncMock(return_value=[])
@@ -200,12 +201,20 @@ class TestShortOrderPayload:
     def _make_loop(self, alpaca):
         from trading.loop import TradingLoop
         loop = TradingLoop.__new__(TradingLoop)
-        loop.alpaca = alpaca
+        loop.broker = alpaca
+        loop.data_broker = alpaca
         loop.risk = make_risk()
         loop.db = MagicMock()
         loop.db.positions = MagicMock()
         loop.db.positions.insert_one = AsyncMock()
         loop.broadcast = MagicMock()
+        loop._daily_entered_date = None
+        loop._daily_entered_tickers = set()
+        loop._reversal_active = False
+        loop._reversal_entries_today = 0
+        loop._brief_top_picks = set()
+        loop._brain_mode = "standalone"
+        loop.signal_bus = None
 
         pm = MagicMock()
         pm.is_in_cooldown = MagicMock(return_value=(False, ""))

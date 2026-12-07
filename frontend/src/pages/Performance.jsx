@@ -129,6 +129,12 @@ export default function Performance() {
     const dd = peak > 0 ? ((pt.value - peak) / peak) * 100 : 0;
     return { i: pt.i, drawdown: Math.min(0, dd) };
   });
+  const rawPods = perf?.by_strategy_pod;
+  const podRows = Array.isArray(rawPods)
+    ? rawPods
+    : rawPods && typeof rawPods === 'object'
+      ? Object.entries(rawPods).map(([pod, stats]) => ({ pod, ...(stats || {}) }))
+      : [];
 
   return (
     <div style={{ padding: 24, maxWidth: 1200 }}>
@@ -195,6 +201,75 @@ export default function Performance() {
             <PeriodBlock label="DAILY   (last 24 h)"  data={perf.daily}   />
             <PeriodBlock label="WEEKLY  (last 7 d)"   data={perf.weekly}  />
             <PeriodBlock label="MONTHLY (last 30 d)"  data={perf.monthly} />
+          </div>
+
+          {/* ── STRATEGY POD ATTRIBUTION ────────────────────────────────── */}
+          <div style={{ fontSize: 8, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.2em', marginBottom: 8 }}>
+            STRATEGY POD ATTRIBUTION
+          </div>
+          <div data-testid="strategy-pod-attribution" style={{ background: 'var(--surface)', border: '1px solid var(--border)', marginBottom: 24 }}>
+            {podRows.length === 0 ? (
+              <div style={{ padding: '24px 20px', textAlign: 'center', color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', fontSize: 11 }}>
+                No closed pod-attributed trades recorded yet.
+              </div>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                  <thead>
+                    <tr style={{ borderBottom: '1px solid var(--border)' }}>
+                      {['POD', 'TRADES', 'WIN RATE', 'AVG R', 'PROFIT FACTOR', 'TOTAL P&L'].map((h, idx) => (
+                        <th key={h} style={{
+                          padding: '9px 16px',
+                          textAlign: idx === 0 ? 'left' : 'right',
+                          fontSize: 9,
+                          color: 'var(--text-muted)',
+                          fontFamily: 'JetBrains Mono',
+                          letterSpacing: '0.12em',
+                          fontWeight: 500,
+                          whiteSpace: 'nowrap',
+                        }}>
+                          {h}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {podRows.map((row) => {
+                      const podName = String(row.pod || row.setup_type || row.name || '—').toUpperCase();
+                      const trades = row.trades ?? row.total_trades ?? 0;
+                      const wrRaw = row.win_rate;
+                      const wrPct = wrRaw != null ? (Number(wrRaw) <= 1 ? Number(wrRaw) * 100 : Number(wrRaw)) : null;
+                      const avgR = row.avg_r != null ? Number(row.avg_r) : null;
+                      const pf = row.profit_factor;
+                      const pnl = row.total_pnl != null ? Number(row.total_pnl) : null;
+
+                      return (
+                        <tr key={podName} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)' }}>
+                          <td style={{ padding: '10px 16px', fontFamily: 'JetBrains Mono', fontSize: 11, fontWeight: 700, color: 'var(--primary)', letterSpacing: '0.08em' }}>
+                            {podName}
+                          </td>
+                          <td style={{ padding: '10px 16px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 12, color: 'var(--text-primary)' }}>
+                            {trades}
+                          </td>
+                          <td style={{ padding: '10px 16px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 12, color: wrPct == null ? 'var(--text-muted)' : wrPct >= 50 ? 'var(--success)' : 'var(--danger)' }}>
+                            {wrPct != null ? `${wrPct.toFixed(1)}%` : '—'}
+                          </td>
+                          <td style={{ padding: '10px 16px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 12, color: avgR == null ? 'var(--text-muted)' : avgR >= 0 ? 'var(--success)' : 'var(--danger)' }}>
+                            {avgR != null ? `${avgR >= 0 ? '+' : ''}${avgR.toFixed(2)}R` : '—'}
+                          </td>
+                          <td style={{ padding: '10px 16px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 12, color: pf == null ? (trades > 0 && (pnl ?? 0) > 0 ? 'var(--success)' : 'var(--text-muted)') : pf >= 1.8 ? 'var(--success)' : pf >= 1.2 ? '#FFCC00' : 'var(--danger)' }}>
+                            {pf == null ? (trades > 0 && (pnl ?? 0) > 0 ? '∞' : '—') : Number(pf).toFixed(2)}
+                          </td>
+                          <td style={{ padding: '10px 16px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 12, color: pnl == null ? 'var(--text-muted)' : pnl >= 0 ? 'var(--success)' : 'var(--danger)' }}>
+                            {pnl != null ? `${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}` : '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
           {/* ── EQUITY CURVE + DRAWDOWN ─────────────────────────────────── */}

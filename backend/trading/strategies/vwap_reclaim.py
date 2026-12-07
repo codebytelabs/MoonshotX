@@ -1,41 +1,36 @@
-"""Session VWAP reclaim — long only, 10:00–14:30 ET, Phase 1."""
+"""Session VWAP reclaim — long only, 10:00–14:30 ET."""
 from __future__ import annotations
 
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from .base import StrategySignal
+from .breakout import _ema_series, _session_bars, _session_vwap_stats, _sort_bars
 
-_ET = timezone(timedelta(hours=-4))  # EDT in July
-
-
-def _in_vwap_window() -> bool:
-    et = datetime.now(_ET)
-    if et.hour < 10 or et.hour > 14:
-        return False
-    if et.hour == 14 and et.minute > 30:
-        return False
-    return True
+_ET = ZoneInfo("America/New_York")
 
 
-def _session_vwap(bars: list[dict]) -> float | None:
-    num = den = 0.0
-    for b in bars:
-        h, l, c = float(b.get("h") or 0), float(b.get("l") or 0), float(b.get("c") or 0)
-        v = float(b.get("v") or 0)
-        if h <= 0 or l <= 0 or c <= 0 or v <= 0:
-            continue
-        num += ((h + l + c) / 3) * v
-        den += v
-    if den <= 0:
-        return None
-    return num / den
+def _in_vwap_window(now_et: datetime | None = None) -> bool:
+    if now_et is None:
+        et = datetime.now(_ET)
+    elif now_et.tzinfo is None:
+        et = now_et.replace(tzinfo=_ET)
+    else:
+        et = now_et.astimezone(_ET)
+    return (10, 0) <= (et.hour, et.minute) <= (14, 30)
 
 
 class VwapReclaimStrategy:
     """Long when price reclaims session VWAP after a brief dip below."""
 
-    async def analyze(self, ticker: str, data_broker, md: dict | None = None) -> StrategySignal | None:
-        if not _in_vwap_window():
+    async def analyze(
+        self,
+        ticker: str,
+        data_broker,
+        md: dict | None = None,
+        now_et: datetime | None = None,
+    ) -> StrategySignal | None:
+        if not _in_vwap_window(now_et):
             return None
 
         md = md or {}
@@ -46,9 +41,18 @@ class VwapReclaimStrategy:
         if not bars or len(bars) < 4:
             return None
 
-        vwap = _session_vwap(bars)
+        bars = _sort_bars(bars)
+        _, sess_bars, _ = _session_bars(bars)
+        vwap, _ = _session_vwap_stats(sess_bars if sess_bars else bars)
         if vwap is None or vwap <= 0:
             return None
+
+        if len(bars) >= 20:
+            closes = [float(b.get("c") or 0) for b in bars]
+            ema9 = _ema_series(closes, 9)[-1]
+            ema20 = _ema_series(closes, 20)[-1]
+            if ema9 < ema20 * 0.999:
+                return None
 
         last = bars[-1]
         last_o = float(last.get("o") or 0)
@@ -69,7 +73,9 @@ class VwapReclaimStrategy:
         if stop >= entry:
             return None
         risk = entry - stop
-        tp = entry + 2 * risk
+        if risk < 0.0005 * entry:
+            return None
+        tp = entry + 2.0 * risk
 
         reclaim_pct = (last_c - vwap) / vwap
         conf = 0.68 + min(0.07, reclaim_pct * 20)

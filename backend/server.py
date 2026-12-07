@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 import uuid
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -62,6 +63,8 @@ class TradingState:
     is_running: bool = False
     is_halted: bool = False
     regime: str = "neutral"
+    raw_regime: str = "neutral"
+    confirmation_steps: int = 3
     loop_count: int = 0
     started_at: Optional[str] = None
 
@@ -87,7 +90,6 @@ def get_components():
     if _data_broker is None:
         from trading.alpaca_client import AlpacaClient
         from agents.pipeline import AgentPipeline
-        from trading.regime import RegimeManager
         from trading.scanner import UniverseScanner
         from trading.risk import RiskManager
         from trading.loop import TradingLoop
@@ -127,7 +129,12 @@ def get_components():
             llm_api_key=_active_llm_key,
             broadcast_fn=lambda data: asyncio.create_task(manager.broadcast(data)),
         )
-        _regime_mgr = RegimeManager()
+        try:
+            from trading.hybrid_regime import HybridRegimeManager
+            _regime_mgr = HybridRegimeManager()
+        except Exception:
+            from trading.regime import RegimeManager
+            _regime_mgr = RegimeManager()
         _scanner = UniverseScanner(data_broker=_data_broker)
         _risk_mgr = RiskManager(db)
         
@@ -188,6 +195,11 @@ class SystemStatus(BaseModel):
     llm_cost_today: float
     account: str = "default"
     brain_mode: str = "standalone"
+    macro_freeze: bool = False
+    macro_freeze_reason: str = ""
+    raw_regime: str = "neutral"
+    confirmation_steps: int = 3
+    pdt_guard: bool = False
 
 class AnalyzeRequest(BaseModel):
     regime: Optional[str] = "neutral"
@@ -208,7 +220,17 @@ async def root():
 
 @api_router.get("/system/status", response_model=SystemStatus)
 async def get_system_status():
-    _, pipeline, _, _, risk_mgr, _ = get_components()
+    from trading import risk as risk_mod
+    from trading import timezone_calendar
+
+    _, pipeline, regime_mgr, _, risk_mgr, _ = get_components()
+    macro_freeze, macro_freeze_reason = timezone_calendar.is_macro_freeze()
+    raw_regime = getattr(state, "raw_regime", None) or state.regime
+    confirmation_steps = getattr(
+        state,
+        "confirmation_steps",
+        getattr(regime_mgr, "_confirmation_steps", 3),
+    )
     return SystemStatus(
         is_running=state.is_running,
         is_halted=state.is_halted,
@@ -220,6 +242,11 @@ async def get_system_status():
         llm_cost_today=round(pipeline.llm_cost_today, 4),
         account=ACCOUNT_LABEL,
         brain_mode=BRAIN_MODE,
+        macro_freeze=bool(macro_freeze),
+        macro_freeze_reason=macro_freeze_reason or "",
+        raw_regime=raw_regime,
+        confirmation_steps=int(confirmation_steps),
+        pdt_guard=bool(risk_mod.PDT_GUARD),
     )
 
 
@@ -320,16 +347,30 @@ async def get_positions():
     try:
         positions = await alpaca.get_positions()
 
-        # Join with MongoDB to get SL, TP stored at trade entry
+        # Join with MongoDB to get SL, TP, setup_type, initial_risk stored at trade entry
         tickers = [p.get("symbol") for p in positions]
         db_docs = await db.positions.find(
             {"ticker": {"$in": tickers}, "status": "open"},
-            {"_id": 0, "ticker": 1, "stop_loss": 1, "take_profit": 1, "entry_price": 1, "decision_id": 1}
+            {
+                "_id": 0,
+                "ticker": 1,
+                "stop_loss": 1,
+                "take_profit": 1,
+                "entry_price": 1,
+                "decision_id": 1,
+                "setup_type": 1,
+                "initial_risk": 1,
+            },
         ).to_list(50)
         db_map = {d["ticker"]: d for d in db_docs}
 
-        # Pull live trailing stop state from position manager in-memory tracking
+        # Pull live trailing stop + R-multiple state from position manager
         trail_map = loop.position_mgr._tracking if loop and loop.position_mgr else {}
+        snap_map = (
+            loop.position_mgr.get_tracking_snapshot()
+            if loop and loop.position_mgr and hasattr(loop.position_mgr, "get_tracking_snapshot")
+            else {}
+        )
 
         TRAIL_DISTANCE_PCT = 0.025
 
@@ -337,32 +378,73 @@ async def get_positions():
         for p in positions:
             symbol = p.get("symbol")
             entry = float(p.get("avg_entry_price", 0))
+            current_px = float(p.get("current_price", 0))
+            side = p.get("side", "long")
+            is_short = side == "short"
             db_pos = db_map.get(symbol, {})
-            stop_loss = db_pos.get("stop_loss") or 0.0
-            take_profit = db_pos.get("take_profit") or 0.0
+            snap = snap_map.get(symbol, {})
+            track = trail_map.get(symbol, {})
+
+            stop_loss = float(snap.get("stop_loss") or db_pos.get("stop_loss") or 0.0)
+            take_profit = float(db_pos.get("take_profit") or 0.0)
             # Partial profit targets from position manager: +5% / +10%
             t1 = round(entry * 1.05, 2) if entry > 0 else 0.0
             t2 = round(entry * 1.10, 2) if entry > 0 else 0.0
-            # Trailing stop from in-memory tracking
-            track = trail_map.get(symbol, {})
-            trailing_active = track.get("trailing_active", False)
+            # Trailing stop & R-multiple tracking
+            trailing_active = bool(snap.get("trailing_active", track.get("trailing_active", False)))
+            breakeven_set = bool(snap.get("breakeven_set", track.get("breakeven_set", False)))
             hwm = track.get("high_watermark", 0.0)
             trailing_stop = round(hwm * (1 - TRAIL_DISTANCE_PCT), 2) if trailing_active and hwm > 0 else 0.0
+
+            valid_db_stop = (
+                entry > 0
+                and stop_loss > 0
+                and ((is_short and stop_loss > entry) or (not is_short and stop_loss < entry))
+            )
+            initial_risk = float(
+                snap.get("initial_risk")
+                or db_pos.get("initial_risk")
+                or (abs(entry - stop_loss) if valid_db_stop else 0.0)
+            )
+            sign = -1.0 if is_short else 1.0
+            target_1r = (
+                float(snap["target_1r"])
+                if "target_1r" in snap
+                else (round(entry + sign * initial_risk, 2) if initial_risk > 0 else 0.0)
+            )
+            target_2r = (
+                float(snap["target_2r"])
+                if "target_2r" in snap
+                else (round(entry + sign * 2.0 * initial_risk, 2) if initial_risk > 0 else 0.0)
+            )
+            if "current_r" in snap:
+                current_r = float(snap["current_r"])
+            elif initial_risk > 0:
+                current_r = round(((entry - current_px) if is_short else (current_px - entry)) / initial_risk, 2)
+            else:
+                current_r = 0.0
+            setup_type = str(snap.get("setup_type") or db_pos.get("setup_type") or "neutral")
+
             result.append({
                 "ticker": symbol,
                 "qty": int(float(p.get("qty", 0))),
                 "entry_price": entry,
-                "current_price": float(p.get("current_price", 0)),
+                "current_price": current_px,
                 "market_value": float(p.get("market_value", 0)),
                 "cost_basis": float(p.get("cost_basis", 0)),
                 "unrealized_pnl": float(p.get("unrealized_pl", 0)),
                 "unrealized_pnl_pct": float(p.get("unrealized_plpc", 0)) * 100,
-                "side": p.get("side", "long"),
+                "side": side,
                 "stop_loss": round(stop_loss, 2),
                 "take_profit": round(take_profit, 2),
                 "target_1": t1,
                 "target_2": t2,
+                "target_1r": target_1r,
+                "target_2r": target_2r,
+                "current_r": current_r,
+                "setup_type": setup_type,
                 "trailing_active": trailing_active,
+                "breakeven_set": breakeven_set,
                 "trailing_stop": trailing_stop,
                 "high_watermark": round(hwm, 2) if hwm > 0 else 0.0,
                 "decision_id": db_pos.get("decision_id"),
@@ -918,6 +1000,63 @@ async def get_performance():
         total_gain = live_eq - initial_deposit
         unrealized_pnl = total_gain - overall_tr["total_pnl"]
 
+        # Aggregate closed DB trades by strategy pod (setup_type)
+        by_strategy_pod: Dict[str, dict] = {}
+        try:
+            closed_docs = await db.positions.find(
+                {"status": "closed"},
+                {
+                    "_id": 0,
+                    "setup_type": 1,
+                    "realized_pnl": 1,
+                    "unrealized_pnl": 1,
+                    "realized_r": 1,
+                    "initial_risk": 1,
+                    "entry_price": 1,
+                    "stop_loss": 1,
+                    "shares": 1,
+                    "qty": 1,
+                },
+            ).to_list(2000)
+            pod_buckets: Dict[str, list] = defaultdict(list)
+            for doc in closed_docs or []:
+                pod = str(doc.get("setup_type") or "neutral")
+                pod_buckets[pod].append(doc)
+            for pod, docs in pod_buckets.items():
+                pnls = [
+                    float(d.get("realized_pnl") if d.get("realized_pnl") is not None else (d.get("unrealized_pnl") or 0.0))
+                    for d in docs
+                ]
+                wins = sum(1 for p in pnls if p > 0)
+                total = len(pnls)
+                sum_w = sum(p for p in pnls if p > 0)
+                sum_l = abs(sum(p for p in pnls if p <= 0))
+                pf = round(sum_w / sum_l, 3) if sum_l > 0 else None
+                r_vals = []
+                for d, pnl in zip(docs, pnls):
+                    if d.get("realized_r") is not None:
+                        r_vals.append(float(d["realized_r"]))
+                    else:
+                        risk = float(d.get("initial_risk") or 0.0)
+                        if risk <= 0:
+                            ep = float(d.get("entry_price") or 0.0)
+                            sl = float(d.get("stop_loss") or 0.0)
+                            if ep > 0 and sl > 0:
+                                risk = abs(ep - sl)
+                        shares = abs(float(d.get("shares") or d.get("qty") or 0.0))
+                        if risk > 0 and shares > 0:
+                            r_vals.append(pnl / (risk * shares))
+                by_strategy_pod[pod] = {
+                    "trades": total,
+                    "wins": wins,
+                    "win_rate": round(wins / total, 4) if total > 0 else 0.0,
+                    "avg_r": round(sum(r_vals) / len(r_vals), 2) if r_vals else 0.0,
+                    "profit_factor": pf,
+                    "total_pnl": round(sum(pnls), 2),
+                }
+        except Exception as pod_err:
+            logger.warning(f"Failed aggregating by_strategy_pod: {pod_err}")
+
         return {
             # ── Legacy flat fields (dashboard stat cards) ───────────────────
             "total_trades":  overall_tr["total_trades"],
@@ -939,6 +1078,7 @@ async def get_performance():
             "daily":    combine(daily_eq,   daily_tr),
             "weekly":   combine(weekly_eq,  weekly_tr),
             "monthly":  combine(monthly_eq, monthly_tr),
+            "by_strategy_pod": by_strategy_pod,
         }
 
     except Exception as e:
@@ -953,7 +1093,79 @@ async def get_performance():
             "max_drawdown": 0, "roi": 0, "sharpe": 0,
             "equity_curve": [], "equity_timestamps": [],
             "overall": empty, "daily": empty, "weekly": empty, "monthly": empty,
+            "by_strategy_pod": {},
         }
+
+
+@api_router.get("/pulse/timemachine/{ticker}")
+async def get_pulse_timemachine(
+    ticker: str,
+    direction: Optional[str] = None,
+    entry: Optional[float] = None,
+    stop: Optional[float] = None,
+    target: Optional[float] = None,
+):
+    """Run on-demand TimeMachine replay for a ticker using passed params or 15m ORB defaults."""
+    from trading.timemachine import evaluate_signal_timemachine
+
+    sym = ticker.upper()
+    _, _, _, scanner, _, _ = get_components()
+    data_broker = get_data_broker()
+    dir_norm = (direction or "long").strip().lower()
+    if dir_norm == "buy":
+        dir_norm = "long"
+    elif dir_norm == "sell":
+        dir_norm = "short"
+
+    if entry is None or stop is None or target is None:
+        bars = []
+        try:
+            bars = await data_broker.get_bars(sym, "5Min", limit=78)
+        except Exception:
+            bars = []
+        if bars:
+            orb_bars = bars[:3]
+            orb_high = max(float(b.get("h") or b.get("high") or 0) for b in orb_bars)
+            orb_lows = [float(b.get("l") or b.get("low") or 0) for b in orb_bars if (b.get("l") or b.get("low"))]
+            orb_low = min(orb_lows) if orb_lows else 0.0
+            last_close = float(bars[-1].get("c") or bars[-1].get("close") or orb_high or 0)
+            if entry is None:
+                entry = last_close if last_close > 0 else orb_high
+            if dir_norm == "short":
+                if stop is None:
+                    stop = orb_high if orb_high > entry else round(entry * 1.015, 2)
+                risk = max(0.01, stop - entry)
+                if target is None:
+                    target = round(entry - 2.0 * risk, 2)
+            else:
+                if stop is None:
+                    stop = orb_low if (0 < orb_low < entry) else round(entry * 0.985, 2)
+                risk = max(0.01, entry - stop)
+                if target is None:
+                    target = round(entry + 2.0 * risk, 2)
+        else:
+            try:
+                md = await scanner.get_ticker_data(sym)
+                px = float(md.get("price", 0) or 0)
+            except Exception:
+                px = 0.0
+            if px > 0:
+                if entry is None:
+                    entry = px
+                if stop is None:
+                    stop = round(entry * (1.015 if dir_norm == "short" else 0.985), 2)
+                if target is None:
+                    target = round(entry * (0.97 if dir_norm == "short" else 1.03), 2)
+
+    signal = {
+        "ticker": sym,
+        "direction": dir_norm,
+        "entry_price": float(entry or 0.0),
+        "stop_price": float(stop or 0.0),
+        "target_price": float(target or 0.0),
+    }
+    tm_result = await evaluate_signal_timemachine(data_broker, signal)
+    return asdict(tm_result)
 
 
 @api_router.get("/system-events")

@@ -1,7 +1,8 @@
 """Risk management — portfolio-scaled, regime-adaptive position & trade limits."""
 import logging
 import math
-from datetime import datetime, timezone, timedelta
+import os
+from datetime import date, datetime, timezone, timedelta
 from typing import Optional
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from trading.reversal import REVERSAL_MAX_POSITIONS
@@ -48,6 +49,19 @@ BASE_CONFIG = {
 
 MAX_POSITION_PCT_CAP = 0.35  # no single long exceeds 35% of portfolio
 
+# FINRA Reg Notice 26-10 default-off; configurable for legacy brokers
+PDT_GUARD = os.environ.get("PDT_GUARD", "false").lower() == "true"
+
+
+def marketable_limit_price(side: str, ref_price: float, collar_bps: int = 15) -> float:
+    """Return a marketable limit price with a bps collar around ref_price."""
+    if ref_price <= 0:
+        return 0.0
+    collar = collar_bps / 10_000.0
+    if side.lower() in ("buy", "long"):
+        return round(ref_price * (1.0 + collar), 2)
+    return round(ref_price * (1.0 - collar), 2)
+
 
 def _get_profile(regime: str) -> dict:
     return REGIME_PROFILES.get(regime, REGIME_PROFILES["neutral"])
@@ -63,6 +77,16 @@ class RiskManager:
         self.consecutive_losses = 0
         self.pause_until: Optional[datetime] = None
         self._date = datetime.now(timezone.utc).date()
+        self._recent_day_trade_dates: list[date] = []
+
+    @staticmethod
+    def marketable_limit_price(side: str, ref_price: float, collar_bps: int = 15) -> float:
+        return marketable_limit_price(side, ref_price, collar_bps)
+
+    def record_day_trade(self, d: date | None = None):
+        """Record a day trade date for FINRA PDT tracking."""
+        trade_date = d if d is not None else datetime.now(timezone.utc).date()
+        self._recent_day_trade_dates.append(trade_date)
 
     def _reset_daily(self):
         today = datetime.now(timezone.utc).date()
@@ -124,6 +148,15 @@ class RiskManager:
 
     def can_trade(self, regime: str) -> tuple[bool, str]:
         self._reset_daily()
+
+        if PDT_GUARD and 0 < self.current_capital < 25_000:
+            today = datetime.now(timezone.utc).date()
+            cutoff = today - timedelta(days=7)
+            self._recent_day_trade_dates = [
+                dt for dt in self._recent_day_trade_dates if dt >= cutoff
+            ]
+            if len(self._recent_day_trade_dates) >= 3:
+                return False, "PDT guard: 3 day trades in 5 sessions under $25k"
 
         if self.pause_until and datetime.now(timezone.utc) < self.pause_until:
             return False, f"Consecutive loss pause until {self.pause_until.strftime('%H:%M')}"

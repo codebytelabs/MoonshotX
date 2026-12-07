@@ -5,7 +5,7 @@ import { useWebSocket } from '../hooks/useWebSocket';
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Brush, Line, ComposedChart
 } from 'recharts';
-import { Play, Square, TrendingUp, TrendingDown, Sunrise } from 'lucide-react';
+import { Play, Square, TrendingUp, TrendingDown, Sunrise, AlertTriangle } from 'lucide-react';
 import { LOCAL_TZ_ABBR, ET_TZ_ABBR, nowET, nowLocal, formatLocalDateTime } from '../utils/time';
 import MorningBriefModal from '../components/MorningBriefModal';
 
@@ -283,6 +283,57 @@ export default function Dashboard() {
         </div>
       </div>
 
+      {/* Macro Freeze Banner */}
+      {status.macro_freeze && (
+        <div
+          data-testid="macro-freeze-banner"
+          style={{
+            background: 'linear-gradient(90deg, rgba(255,59,48,0.16), rgba(255,149,0,0.12))',
+            border: '1px solid rgba(255,149,0,0.65)',
+            padding: '10px 16px',
+            marginBottom: 16,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <AlertTriangle size={15} color="#FF9500" style={{ flexShrink: 0 }} />
+            <span style={{
+              fontFamily: 'JetBrains Mono',
+              fontSize: 11,
+              fontWeight: 700,
+              letterSpacing: '0.14em',
+              color: '#FF9500',
+            }}>
+              MACRO FREEZE ACTIVE
+            </span>
+            {status.macro_freeze_reason && (
+              <span style={{
+                fontFamily: 'JetBrains Mono',
+                fontSize: 11,
+                color: 'var(--text-primary)',
+              }}>
+                — {status.macro_freeze_reason}
+              </span>
+            )}
+          </div>
+          <span style={{
+            fontFamily: 'JetBrains Mono',
+            fontSize: 9,
+            letterSpacing: '0.12em',
+            color: '#FF3B30',
+            border: '1px solid rgba(255,59,48,0.45)',
+            background: 'rgba(255,59,48,0.1)',
+            padding: '2px 7px',
+          }}>
+            NEW ENTRIES PAUSED
+          </span>
+        </div>
+      )}
+
       {/* Stats Grid */}
       <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 mb-5">
         <StatCard
@@ -450,7 +501,26 @@ export default function Dashboard() {
           <div style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.15em', marginBottom: 16 }}>MARKET REGIME</div>
           {regime ? (
             <div>
-              <div style={{ marginBottom: 16 }}><RegimeBadge regime={regime.regime} /></div>
+              <div style={{ marginBottom: 16, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <RegimeBadge regime={regime.regime} />
+                {status.raw_regime && status.raw_regime !== (status.regime || regime.regime) && (
+                  <span
+                    data-testid="regime-hysteresis-pill"
+                    style={{
+                      fontFamily: 'JetBrains Mono',
+                      fontSize: 9,
+                      letterSpacing: '0.08em',
+                      padding: '3px 7px',
+                      border: '1px solid rgba(255,204,0,0.35)',
+                      background: 'rgba(255,204,0,0.08)',
+                      color: '#FFCC00',
+                      display: 'inline-block',
+                    }}
+                  >
+                    {`RAW: ${status.raw_regime.toUpperCase()} (${status.confirmation_steps || 3}-BAR HYST)`}
+                  </span>
+                )}
+              </div>
               {[
                 { label: 'VIX', value: regime.vix?.toFixed(1), bar: Math.min(100, (regime.vix / 50) * 100), color: regime.vix > 28 ? '#FF3B30' : regime.vix > 20 ? '#FFCC00' : '#00FF87' },
                 { label: 'FEAR/GREED', value: regime.fear_greed?.toFixed(0) + '/100', bar: regime.fear_greed, color: regime.fear_greed < 30 ? '#FF3B30' : regime.fear_greed > 70 ? '#00FF87' : '#FFCC00' },
@@ -622,9 +692,35 @@ export default function Dashboard() {
                       <td style={{ padding: '8px 14px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 10, color: 'var(--text-muted)' }}>
                         {log.duration_s != null ? `${log.duration_s}s` : '—'}
                       </td>
-                      <td style={{ padding: '8px 14px', fontFamily: 'JetBrains Mono', fontSize: 10, color: 'var(--text-muted)', maxWidth: 300 }}>
-                        <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {log.reasoning || '—'}
+                      <td style={{ padding: '8px 14px', fontFamily: 'JetBrains Mono', fontSize: 10, color: 'var(--text-muted)', maxWidth: 340 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, overflow: 'hidden' }}>
+                          {log.timemachine && log.timemachine.ok && (() => {
+                            const tm = log.timemachine;
+                            const expR = Number(tm.expected_r ?? 0);
+                            const rawShare = tm.target_share ?? tm.target_prob;
+                            const sharePct = rawShare != null ? Math.round(Number(rawShare) * 100) : null;
+                            const tmPositive = expR > 0 && tm.passed !== false;
+                            const tmColor = tm.passed === false ? 'var(--danger)' : tmPositive ? 'var(--success)' : '#FFCC00';
+                            return (
+                              <span
+                                data-testid="timemachine-pill"
+                                style={{
+                                  flexShrink: 0,
+                                  fontSize: 9,
+                                  padding: '1px 5px',
+                                  border: `1px solid ${tm.passed === false ? 'rgba(255,59,48,0.35)' : tmPositive ? 'rgba(0,255,135,0.35)' : 'rgba(255,204,0,0.35)'}`,
+                                  background: tm.passed === false ? 'rgba(255,59,48,0.08)' : tmPositive ? 'rgba(0,255,135,0.08)' : 'rgba(255,204,0,0.08)',
+                                  color: tmColor,
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {`TM E[R]: ${expR >= 0 ? '+' : ''}${expR.toFixed(2)}R${sharePct != null ? ` · ${sharePct}%` : ''}`}
+                              </span>
+                            );
+                          })()}
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {log.reasoning || '—'}
+                          </span>
                         </div>
                       </td>
                     </tr>
