@@ -73,11 +73,35 @@ async def test_openrouter_fallback_and_reasoning_effort():
 
 
 @pytest.mark.asyncio
+async def test_compact_pretrade_timeout_fails_open():
+    class SlowLLM(StubChatLLM):
+        async def chat(self, *a, **kw):
+            await asyncio.sleep(2.0)
+            return await super().chat(*a, **kw)
+
+    preset = PresetLoader().get("pretrade_committee_compact")
+    preset.tasks[0].timeout_ms = 500
+    with tempfile.TemporaryDirectory() as tmpdir:
+        engine = SwarmEngine(chat=SlowLLM(), registry=ToolRegistry(), skill_loader=SkillLoader(), base_trace_dir=tmpdir)
+        advice = await engine.run(
+            preset=preset,
+            inputs={
+                "ticker": "MOD", "direction": "SHORT", "setup_type": "short_breakdown",
+                "price": 100.0, "regime": "choppy", "regime_confidence": 0.8,
+                "conviction": 0.72, "atr_pct": 2.0, "sector": "industrials", "days_to_earnings": 30,
+            },
+            timeout_seconds=1,
+        )
+    assert advice.verdict == "proceed"
+    assert "swarm_api_unavailable" in advice.risk_gates_triggered
+
+
+@pytest.mark.asyncio
 async def test_compact_pretrade_preset_single_call():
     preset = PresetLoader().get("pretrade_committee_compact")
     assert preset is not None
     assert len(preset.tasks) == 1
-    assert preset.tasks[0].timeout_ms == 18000
+    assert preset.tasks[0].timeout_ms == 25000
 
     cro_json = json.dumps({
         "verdict": "proceed_reduced",

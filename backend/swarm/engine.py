@@ -188,4 +188,4 @@ class SwarmEngine:
             )
             return result.final_text, result.cost_usd
         except asyncio.TimeoutError:
-            return f'{{"verdict":"skip","reason":"timeout","task":"{task.id}"}}', 0.0
+            return "[Task timed out]", 0.0

@@ -19,6 +19,16 @@ from trading.regime import RegimeManager, _fetch_regime_data
 
 logger = logging.getLogger("moonshotx.hybrid_regime")
 
+def _sanitize_json_numbers(obj):
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else 0.0
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_numbers(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_numbers(v) for v in obj]
+    return obj
+
+
 # Cache for technical regime data (separate from sentiment cache)
 _TECH_CACHE: Dict = {"regime": "neutral", "updated_at": None, "data": {}}
 _TECH_TTL_SECONDS = 600  # 10 minutes (200-SMA changes slowly)
@@ -298,7 +308,7 @@ class HybridRegimeManager:
         else:
             logger.info(f"[HYBRID REGIME] Both agree: {hybrid_regime} (confidence={confidence:.0%})")
 
-        return result
+        return _sanitize_json_numbers(result)
 
     async def _fetch_technical(self) -> dict:
         """Fetch technical regime data with caching."""

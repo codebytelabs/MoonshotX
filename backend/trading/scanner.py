@@ -53,7 +53,7 @@ _BLOCKED_TICKERS = {
 
 _LEVERAGED_ETFS = {
     "SOXL", "SOXS", "TQQQ", "SQQQ", "SPXU", "SPXS", "UPRO", "TZA", "TNA",
-    "LABU", "LABD", "FNGU", "FNGD", "TSLL", "TSLS", "SPDN", "UVXY", "SVXY",
+    "LABU", "LABD", "FNGU", "FNGD", "TSLL", "TSLS", "TSLQ", "SPDN", "UVXY", "SVXY",
     "NUGT", "DUST", "JNUG", "JDST", "TECL", "TECS", "FAS", "FAZ",
     "ERX", "ERY", "NAIL", "DRV", "CURE", "DPST", "BITO",
     "UVIX", "VXX", "VIXY", "SVOL",  # volatility products

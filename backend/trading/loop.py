@@ -179,7 +179,7 @@ class TradingLoop:
 
         self._swarm_cost_today += float(getattr(advice, "cost_usd", 0.0) or 0.0)
         gates = getattr(advice, "risk_gates_triggered", None) or []
-        if cache_key is not None and "swarm_api_unavailable" not in gates:
+        if cache_key is not None and "swarm_api_unavailable" not in gates and "swarm_timeout" not in gates:
             self._swarm_verdict_cache[cache_key] = (time.monotonic(), cur_price, advice)
         return advice
 

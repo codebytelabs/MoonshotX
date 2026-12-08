@@ -20,12 +20,12 @@ class AlpacaClient:
         })
 
     def _get(self, path: str) -> Any:
-        r = self.session.get(f"{self.base_url}{path}")
+        r = self.session.get(f"{self.base_url}{path}", timeout=15)
         r.raise_for_status()
         return r.json()
 
     def _post(self, path: str, data: dict) -> Any:
-        r = self.session.post(f"{self.base_url}{path}", json=data)
+        r = self.session.post(f"{self.base_url}{path}", json=data, timeout=15)
         r.raise_for_status()
         return r.json()
 
@@ -209,7 +209,7 @@ class AlpacaClient:
     # ── Data API screener (data.alpaca.markets) ──────────────────────────
 
     def _data_get(self, path: str) -> Any:
-        r = self.session.get(f"https://data.alpaca.markets{path}")
+        r = self.session.get(f"https://data.alpaca.markets{path}", timeout=15)
         r.raise_for_status()
         return r.json()
 

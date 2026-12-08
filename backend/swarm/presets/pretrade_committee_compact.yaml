@@ -17,7 +17,7 @@ agents:
 tasks:
   - id: "committee_verdict"
     agent_id: "unified_risk_committee"
-    timeout_ms: 18000
+    timeout_ms: 25000
     prompt_template: |
       Evaluate candidate trade: {ticker} ({direction}, setup={setup_type}) @ ${price}.
       Regime: {regime} (Confidence: {regime_confidence}) | Conviction: {conviction}
