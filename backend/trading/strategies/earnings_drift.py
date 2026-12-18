@@ -61,7 +61,17 @@ class EarningsDriftStrategy:
         if first_open <= 0:
             return None
         gap_pct = (first_open - prev_close) / prev_close
-        if gap_pct < 0.02:
+        surprise_raw = md.get("eps_surprise_pct")
+        try:
+            surprise_pct = float(surprise_raw) if surprise_raw is not None else None
+        except (TypeError, ValueError):
+            surprise_pct = None
+        min_gap = (
+            0.015
+            if (md.get("pead_catalyst") and surprise_pct is not None and surprise_pct >= 2.0)
+            else 0.02
+        )
+        if gap_pct < min_gap:
             return None
 
         if not or_bars:
@@ -91,8 +101,8 @@ class EarningsDriftStrategy:
             return None
         tp = entry + 2.0 * risk
 
-        conf = min(0.90, 0.72 + min(0.15, (gap_pct - 0.02) * 2.0))
-        ta = min(90, 72 + int(min(18, gap_pct * 250)))
+        conf = min(0.90, 0.72 + min(0.15, max(0.0, gap_pct - 0.02) * 2.0))
+        ta = min(90, 72 + int(min(18, max(0.0, gap_pct) * 250)))
 
         return StrategySignal(
             ticker=ticker,

@@ -338,6 +338,7 @@ class PositionManager:
                     symbol, entry_regime, entry_price, current_price, is_short,
                 )
                 self._tracking[symbol] = track
+                track["last_price"] = current_price
                 jump = (
                     REGIME_SEVERITY.get(regime, 1) - REGIME_SEVERITY.get(entry_regime, 1)
                 )
@@ -435,6 +436,7 @@ class PositionManager:
 
             track = self._tracking[symbol]
             track["is_short"] = is_short  # keep in sync with live Alpaca position
+            track["last_price"] = current_price
 
             initial_risk = float(track.get("initial_risk", 0.0) or 0.0)
             if initial_risk > 0:
@@ -852,14 +854,20 @@ class PositionManager:
             )
             logger.info(f"[PM] {symbol}: cooldown set {cooldown_label} (reason={reason}, persisted to DB)")
 
+        update_fields = {
+            "status": "closed",
+            "close_reason": reason,
+            "closed_at": datetime.now(timezone.utc).isoformat(),
+            "realized_pnl": round(unrealized_pnl, 2),
+            "realized_pnl_source": "pm_estimate",
+        }
+        track = self._tracking.get(symbol)
+        if track and float(track.get("last_price") or 0) > 0:
+            update_fields["intended_exit_price"] = float(track["last_price"])
+
         await self.db.positions.update_one(
             {"ticker": symbol, "status": "open"},
-            {"$set": {
-                "status": "closed",
-                "close_reason": reason,
-                "closed_at": datetime.now(timezone.utc).isoformat(),
-                "realized_pnl": round(unrealized_pnl, 2),
-            }},
+            {"$set": update_fields},
         )
 
     async def _cancel_existing_stops(self, symbol: str):

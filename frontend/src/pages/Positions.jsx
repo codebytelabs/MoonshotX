@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import axios from 'axios';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { TrendingUp, TrendingDown, RefreshCw, Target, Shield } from 'lucide-react';
@@ -48,6 +48,20 @@ function PositionCard({ pos }) {
   const hasCurrentR = pos.current_r != null;
   const currentRVal = hasCurrentR ? Number(pos.current_r) : 0;
   const currentRColor = currentRVal >= 0 ? 'var(--success)' : 'var(--danger)';
+  const hasPead = Boolean(
+    pos.pead_catalyst ||
+    (pos.catalyst_tags || []).some(t => String(t).startsWith('PEAD'))
+  );
+  const has8k = Boolean(
+    pos.has_8k ||
+    (pos.catalyst_tags || []).some(t => String(t).startsWith('8-K'))
+  );
+  const has13d = Boolean(
+    pos.has_13d ||
+    (pos.catalyst_tags || []).some(t => String(t).includes('13D'))
+  );
+  const buzzZ = Number(pos.buzz_z || 0);
+  const hasBuzz = buzzZ >= 1.5;
 
   return (
     <div style={{
@@ -94,6 +108,63 @@ function PositionCard({ pos }) {
                 }}
               >
                 {`${currentRVal >= 0 ? '+' : ''}${currentRVal.toFixed(1)}R`}
+              </span>
+            )}
+            {hasPead && (
+              <span
+                data-testid="position-badge-pead"
+                style={{
+                  fontSize: 9, fontFamily: 'JetBrains Mono', fontWeight: 600, letterSpacing: '0.08em',
+                  padding: '2px 6px',
+                  border: '1px solid rgba(0,255,135,0.35)',
+                  background: 'rgba(0,255,135,0.08)',
+                  color: 'var(--success)',
+                }}
+              >
+                PEAD
+              </span>
+            )}
+            {has8k && (
+              <span
+                data-testid="position-badge-8k"
+                style={{
+                  fontSize: 9, fontFamily: 'JetBrains Mono', fontWeight: 600, letterSpacing: '0.08em',
+                  padding: '2px 6px',
+                  border: '1px solid rgba(255,204,0,0.35)',
+                  background: 'rgba(255,204,0,0.08)',
+                  color: '#FFCC00',
+                }}
+              >
+                8-K
+              </span>
+            )}
+            {has13d && (
+              <span
+                data-testid="position-badge-13d"
+                style={{
+                  fontSize: 9, fontFamily: 'JetBrains Mono', fontWeight: 600, letterSpacing: '0.08em',
+                  padding: '2px 6px',
+                  border: '1px solid rgba(191,90,242,0.4)',
+                  background: 'rgba(191,90,242,0.10)',
+                  color: '#BF5AF2',
+                }}
+              >
+                13D
+              </span>
+            )}
+            {hasBuzz && (
+              <span
+                data-testid="position-badge-buzz"
+                title={`Social buzz z-score: ${buzzZ.toFixed(2)}`}
+                style={{
+                  fontSize: 9, fontFamily: 'JetBrains Mono', fontWeight: 600, letterSpacing: '0.08em',
+                  padding: '2px 6px',
+                  border: '1px solid rgba(255,149,0,0.4)',
+                  background: 'rgba(255,149,0,0.10)',
+                  color: '#FF9500',
+                }}
+              >
+                {`BUZZ ${buzzZ.toFixed(1)}σ`}
               </span>
             )}
           </div>
@@ -184,10 +255,16 @@ export default function Positions() {
   const { lastEvent } = useWebSocket();
   const [positions, setPositions] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [account, setAccount] = useState(null);
+  const initialLoadRef = useRef(true);
 
-  const fetchPositions = useCallback(async () => {
-    setLoading(true);
+  const fetchPositions = useCallback(async (isBackground = false) => {
+    if (initialLoadRef.current && !isBackground) {
+      setLoading(true);
+    } else if (!isBackground) {
+      setRefreshing(true);
+    }
     try {
       const [posR, accR] = await Promise.all([
         axios.get(`${API}/positions`),
@@ -195,19 +272,22 @@ export default function Positions() {
       ]);
       setPositions(posR.data);
       setAccount(accR.data);
-    } catch (e) {}
-    setLoading(false);
+    } catch (e) {} finally {
+      initialLoadRef.current = false;
+      setLoading(false);
+      setRefreshing(false);
+    }
   }, []);
 
   useEffect(() => {
-    fetchPositions();
-    const interval = setInterval(fetchPositions, 10000);
+    fetchPositions(false);
+    const interval = setInterval(() => fetchPositions(true), 10000);
     return () => clearInterval(interval);
   }, [fetchPositions]);
 
   useEffect(() => {
     if (lastEvent?.type === 'position_update') {
-      fetchPositions();
+      fetchPositions(true);
     }
   }, [lastEvent, fetchPositions]);
 
@@ -231,8 +311,12 @@ export default function Positions() {
               {totalPnl >= 0 ? '+' : ''}${totalPnl.toFixed(2)}
             </div>
           </div>
-          <button onClick={fetchPositions} style={{ background: 'transparent', border: '1px solid var(--border)', color: 'var(--text-muted)', padding: '6px 10px', cursor: 'pointer' }}>
-            <RefreshCw size={14} />
+          <button
+            onClick={() => fetchPositions(false)}
+            disabled={refreshing}
+            style={{ background: 'transparent', border: '1px solid var(--border)', color: 'var(--text-muted)', padding: '6px 10px', cursor: 'pointer' }}
+          >
+            <RefreshCw size={14} className={refreshing ? 'agent-running' : ''} />
           </button>
         </div>
       </div>

@@ -30,6 +30,7 @@ tasks:
       Quant & Tape: Setup Conv={conviction} | TA={ta_score}/100 | RSI={rsi} | EMA9>21={ema_bullish} | RVOL={vol_ratio}x | 5d Mom={mom5}% | ATR%={atr_pct}%
       TimeMachine (10k Monte Carlo): {timemachine_summary}
       Context: Sector={sector} | Days to Earnings={days_to_earnings} | Morning Brief Bias={brief_bias}
+      Catalysts & Buzz: SEC={sec_catalysts} | PEAD={pead_catalyst} | Buzz Z={buzz_z} ({buzz_gate}) | RS vs SPY={rs_vs_spy_1d}% (1D) / {rs_vs_spy_5d}% (5D)
 
       Output STRICT JSON ONLY matching this exact SwarmAdvice v2 schema:
       {
