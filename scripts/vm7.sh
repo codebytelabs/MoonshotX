@@ -118,6 +118,7 @@ cmd_deploy() {
     --exclude 'backend/venv' \
     --exclude '.env' \
     --exclude '.env.*' \
+    --exclude 'MoonshotX-Forex/.env' \
     --exclude 'frontend/.env*' \
     --exclude '__pycache__' \
     --exclude 'backups' \
@@ -179,20 +180,56 @@ REMOTE_EOF
 }
 
 cmd_pull_backup() {
-  local stamp
-  stamp="$(date -u +%Y-%m-%d)"
-  local dest_dir="${LOCAL_BACKUP_ROOT}/${stamp}"
-  mkdir -p "${dest_dir}"
+  local mode="${1:-full}"
+  local pull_only="${2:-}"
+  if [[ "${mode}" != "full" && "${mode}" != "diff" ]]; then
+    red "Usage: $0 pull-backup [full|diff] [--pull-only]"
+    exit 1
+  fi
 
-  bold "Creating & pulling VM7 daily disaster-recovery backup -> ${dest_dir}"
-  remote "${BOT_DIR}/scripts/vm7_backup_snapshot.sh"
+  local full_root="${LOCAL_BACKUP_ROOT}/full"
+  local diff_root="${LOCAL_BACKUP_ROOT}/diff"
+  mkdir -p "${full_root}" "${diff_root}"
 
+  if [[ "${pull_only}" != "--pull-only" ]]; then
+    bold "Running VM7 ${mode} DR backup (pulse + forex + hedgefund)..."
+    remote "${BOT_DIR}/scripts/vm7_dr_backup.sh ${mode}"
+  fi
+
+  # Sync AES-256 decryption key to MacBook (chmod 600) if present on VM7
+  if remote "[ -f /root/.moonshotx-backup.pass ]" 2>/dev/null; then
+    scp -q ${SSH_OPTS} "${VM_USER}@${VM_HOST}:/root/.moonshotx-backup.pass" "${HOME}/.moonshotx-backup.pass"
+    chmod 600 "${HOME}/.moonshotx-backup.pass"
+  fi
+
+  local remote_link="${BOT_DIR}/backups/dr/latest_${mode}"
+  local snap_name
+  snap_name="$(remote "basename \"\$(readlink -f '${remote_link}')\"")"
+  if [[ -z "${snap_name}" || "${snap_name}" == "latest_${mode}" ]]; then
+    red "No remote ${mode} snapshot found on VM7"
+    return 1
+  fi
+
+  local dest_dir link_args=()
+  if [[ "${mode}" == "full" ]]; then
+    dest_dir="${full_root}/${snap_name}"
+  else
+    dest_dir="${diff_root}/${snap_name}"
+    if [[ -d "${LOCAL_BACKUP_ROOT}/latest_full" ]]; then
+      link_args=(--link-dest="$(cd "${LOCAL_BACKUP_ROOT}/latest_full" && pwd)")
+    fi
+  fi
+  local stage_dir="${dest_dir}.staging.$$"
+  mkdir -p "${stage_dir}"
+
+  bold "Pulling VM7 ${mode} backup (${snap_name}) -> ${dest_dir}"
   local attempt=1
   local max_attempts=3
-  until rsync -avz --partial -e "ssh ${SSH_OPTS} -o ServerAliveInterval=15 -o ServerAliveCountMax=3" \
-    "${VM_USER}@${VM_HOST}:${BOT_DIR}/backups/latest/" \
-    "${dest_dir}/"; do
+  until rsync -avz --partial "${link_args[@]}" -e "ssh ${SSH_OPTS} -o ServerAliveInterval=15 -o ServerAliveCountMax=3" \
+    "${VM_USER}@${VM_HOST}:${remote_link}/" \
+    "${stage_dir}/"; do
     if [ "${attempt}" -ge "${max_attempts}" ]; then
+      rm -rf "${stage_dir}"
       red "Backup rsync failed after ${max_attempts} attempts"
       return 1
     fi
@@ -201,32 +238,127 @@ cmd_pull_backup() {
     sleep 3
   done
 
-  ln -sfn "${dest_dir}" "${LOCAL_BACKUP_ROOT}/latest"
+  # Verify integrity of all 3 MongoDB archives locally BEFORE promoting or pruning old backups
+  for arch in \
+    "${stage_dir}/pulse/moonshotx_pulse.archive.gz" \
+    "${stage_dir}/forex/moonshotx_forex.archive.gz" \
+    "${stage_dir}/hedgefund/moonshotx_hedgefund.archive.gz"; do
+    if [[ ! -s "${arch}" ]] || ! gzip -t "${arch}"; then
+      rm -rf "${stage_dir}"
+      red "Local integrity check FAILED for ${arch} — old backups preserved!"
+      return 1
+    fi
+  done
 
-  # Prune local backups older than 30 days
-  find "${LOCAL_BACKUP_ROOT}" -maxdepth 1 -type d -name '20*' -mtime +30 -exec rm -rf {} + 2>/dev/null || true
+  rm -rf "${dest_dir}"
+  mv "${stage_dir}" "${dest_dir}"
 
-  green "✅ Backup complete: ${dest_dir}"
-  ls -lh "${dest_dir}"
+  if [[ "${mode}" == "full" ]]; then
+    ln -sfn "${dest_dir}" "${LOCAL_BACKUP_ROOT}/latest_full"
+    ln -sfn "${dest_dir}" "${LOCAL_BACKUP_ROOT}/latest"
+    # Safe Verify-Then-Delete: prune old fulls, legacy flat date dirs, and superseded diffs
+    for old in "${full_root}"/*; do
+      [[ -d "${old}" && "$(basename "${old}")" != "${snap_name}" ]] && rm -rf "${old}"
+    done
+    rm -rf "${diff_root}"/*
+    find "${LOCAL_BACKUP_ROOT}" -maxdepth 1 -type d -name '20*' -exec rm -rf {} + 2>/dev/null || true
+  else
+    ln -sfn "${dest_dir}" "${LOCAL_BACKUP_ROOT}/latest_diff"
+    ln -sfn "${dest_dir}" "${LOCAL_BACKUP_ROOT}/latest"
+    local today_prefix="${snap_name%%_*}"
+    for old in "${diff_root}"/*; do
+      [[ -d "${old}" && "$(basename "${old}")" != "${today_prefix}"* ]] && rm -rf "${old}"
+    done
+  fi
+
+  green "✅ Local ${mode} backup verified & complete: ${dest_dir}"
+  du -sh "${dest_dir}" "${dest_dir}"/* 2>/dev/null || true
 }
 
 cmd_restore_backup() {
-  local src_dir="${1:-${LOCAL_BACKUP_ROOT}/latest}"
-  if [ ! -d "${src_dir}" ]; then
+  local src_dir="${1:-${LOCAL_BACKUP_ROOT}/latest_full}"
+  local project="${2:-all}"
+  if [[ "${src_dir}" == "full" ]]; then
+    src_dir="${LOCAL_BACKUP_ROOT}/latest_full"
+  elif [[ "${src_dir}" == "diff" ]]; then
+    src_dir="${LOCAL_BACKUP_ROOT}/latest_diff"
+  fi
+  if [[ ! -d "${src_dir}" ]]; then
     red "Backup directory not found: ${src_dir}"
     exit 1
   fi
-  bold "Restoring backup from ${src_dir} -> VM7 (${VM_HOST})..."
-  remote "systemctl stop ${SERVICE_BOT} || true"
-  rsync -avz -e "ssh ${SSH_OPTS}" "${src_dir}/data/" "${VM_USER}@${VM_HOST}:${BOT_DIR}/data/"
-  rsync -avz -e "ssh ${SSH_OPTS}" "${src_dir}/config/" "${VM_USER}@${VM_HOST}:${BOT_DIR}/config/"
-  [ -f "${src_dir}/PERFORMANCE_LOG.md" ] && scp ${SSH_OPTS} "${src_dir}/PERFORMANCE_LOG.md" "${VM_USER}@${VM_HOST}:${BOT_DIR}/PERFORMANCE_LOG.md"
-  if [ -f "${src_dir}/${MONGO_DB}.archive.gz" ]; then
-    scp ${SSH_OPTS} "${src_dir}/${MONGO_DB}.archive.gz" "${VM_USER}@${VM_HOST}:/tmp/${MONGO_DB}.archive.gz"
-    remote "docker exec -i ${MONGO_CONTAINER} mongorestore --drop --gzip --archive < /tmp/${MONGO_DB}.archive.gz && rm -f /tmp/${MONGO_DB}.archive.gz"
+  bold "Restoring (${project}) from ${src_dir} -> VM7 (${VM_HOST})..."
+
+  restore_one_db() {
+    local arch="$1"
+    local db_name="$2"
+    if [[ -f "${arch}" ]]; then
+      scp -q ${SSH_OPTS} "${arch}" "${VM_USER}@${VM_HOST}:/tmp/${db_name}.archive.gz"
+      remote "docker exec -i ${MONGO_CONTAINER} mongorestore --drop --gzip --archive --nsInclude='${db_name}.*' < /tmp/${db_name}.archive.gz && rm -f /tmp/${db_name}.archive.gz"
+    fi
+  }
+
+  if [[ "${project}" == "all" || "${project}" == "pulse" ]] && [[ -d "${src_dir}/pulse" ]]; then
+    cyan "Restoring pulse..."
+    remote "systemctl stop ${SERVICE_BOT} || true"
+    [[ -d "${src_dir}/pulse/data" ]] && rsync -az -e "ssh ${SSH_OPTS}" "${src_dir}/pulse/data/" "${VM_USER}@${VM_HOST}:${BOT_DIR}/data/"
+    [[ -f "${src_dir}/pulse/sessions.db" ]] && scp -q ${SSH_OPTS} "${src_dir}/pulse/sessions.db" "${VM_USER}@${VM_HOST}:${BOT_DIR}/data/sessions.db"
+    [[ -d "${src_dir}/pulse/config" ]] && rsync -az -e "ssh ${SSH_OPTS}" "${src_dir}/pulse/config/" "${VM_USER}@${VM_HOST}:${BOT_DIR}/config/"
+    [[ -f "${src_dir}/pulse/PERFORMANCE_LOG.md" ]] && scp -q ${SSH_OPTS} "${src_dir}/pulse/PERFORMANCE_LOG.md" "${VM_USER}@${VM_HOST}:${BOT_DIR}/PERFORMANCE_LOG.md"
+    [[ -f "${src_dir}/pulse/dot.env.backup" ]] && scp -q ${SSH_OPTS} "${src_dir}/pulse/dot.env.backup" "${VM_USER}@${VM_HOST}:${BOT_DIR}/.env" && remote "chmod 600 ${BOT_DIR}/.env"
+    restore_one_db "${src_dir}/pulse/moonshotx_pulse.archive.gz" "moonshotx_pulse"
+    remote "systemctl start ${SERVICE_BOT}"
   fi
-  remote "systemctl start ${SERVICE_BOT}"
-  green "✅ Restore complete and backend restarted"
+
+  if [[ "${project}" == "all" || "${project}" == "forex" ]] && [[ -d "${src_dir}/forex" ]]; then
+    cyan "Restoring forex..."
+    remote "systemctl stop moonshotx-forex.service || true"
+    [[ -d "${src_dir}/forex/data" ]] && rsync -az -e "ssh ${SSH_OPTS}" "${src_dir}/forex/data/" "${VM_USER}@${VM_HOST}:${BOT_DIR}/MoonshotX-Forex/data/"
+    [[ -f "${src_dir}/forex/dot.env.backup" ]] && scp -q ${SSH_OPTS} "${src_dir}/forex/dot.env.backup" "${VM_USER}@${VM_HOST}:${BOT_DIR}/MoonshotX-Forex/.env" && remote "chmod 600 ${BOT_DIR}/MoonshotX-Forex/.env"
+    restore_one_db "${src_dir}/forex/moonshotx_forex.archive.gz" "moonshotx_forex"
+    remote "systemctl start moonshotx-forex.service"
+  fi
+
+  if [[ "${project}" == "all" || "${project}" == "hedgefund" ]] && [[ -d "${src_dir}/hedgefund" ]]; then
+    cyan "Restoring hedgefund..."
+    remote "systemctl stop moonshotx-hedgefund-api.service || true"
+    [[ -d "${src_dir}/hedgefund/data" ]] && rsync -az -e "ssh ${SSH_OPTS}" "${src_dir}/hedgefund/data/" "${VM_USER}@${VM_HOST}:/opt/moonshotx-hedgefund/data/"
+    [[ -f "${src_dir}/hedgefund/sessions.db" ]] && scp -q ${SSH_OPTS} "${src_dir}/hedgefund/sessions.db" "${VM_USER}@${VM_HOST}:/opt/moonshotx-hedgefund/data/sessions.db"
+    [[ -d "${src_dir}/hedgefund/config" ]] && rsync -az -e "ssh ${SSH_OPTS}" "${src_dir}/hedgefund/config/" "${VM_USER}@${VM_HOST}:/opt/moonshotx-hedgefund/config/"
+    [[ -f "${src_dir}/hedgefund/dot.env.backup" ]] && scp -q ${SSH_OPTS} "${src_dir}/hedgefund/dot.env.backup" "${VM_USER}@${VM_HOST}:/opt/moonshotx-hedgefund/.env" && remote "chmod 600 /opt/moonshotx-hedgefund/.env"
+    restore_one_db "${src_dir}/hedgefund/moonshotx_hedgefund.archive.gz" "moonshotx_hedgefund"
+    remote "systemctl start moonshotx-hedgefund-api.service"
+  fi
+
+  green "✅ Restore (${project}) complete and services restarted"
+}
+
+cmd_gdrive_setup() {
+  if ! command -v rclone >/dev/null 2>&1; then
+    red "rclone not installed locally. Run: brew install rclone"
+    exit 1
+  fi
+  bold "1/3  Authorizing Google Drive (opens browser once on your Mac)..."
+  if ! rclone listremotes 2>/dev/null | grep -qx "gdrive:"; then
+    rclone config create gdrive drive scope drive
+  else
+    yellow "Local rclone remote 'gdrive:' already exists — reusing it."
+  fi
+
+  bold "2/3  Copying rclone Google Drive config & AES-256 backup key to VM7..."
+  local conf_path
+  conf_path="$(rclone config file | tail -n 1)"
+  remote "mkdir -p /root/.config/rclone && chmod 700 /root/.config/rclone"
+  scp -q ${SSH_OPTS} "${conf_path}" "${VM_USER}@${VM_HOST}:/root/.config/rclone/rclone.conf"
+  remote "chmod 600 /root/.config/rclone/rclone.conf"
+  remote "if [ ! -s /root/.moonshotx-backup.pass ]; then openssl rand -base64 32 > /root/.moonshotx-backup.pass && chmod 600 /root/.moonshotx-backup.pass; fi"
+  scp -q ${SSH_OPTS} "${VM_USER}@${VM_HOST}:/root/.moonshotx-backup.pass" "${HOME}/.moonshotx-backup.pass"
+  chmod 600 "${HOME}/.moonshotx-backup.pass"
+
+  bold "3/3  Testing live encrypted full backup -> Google Drive (gdrive:MoonshotX-VM7-Backups)..."
+  remote "${BOT_DIR}/scripts/vm7_dr_backup.sh full"
+  remote "rclone lsf -R gdrive:MoonshotX-VM7-Backups/"
+  green "✅ Google Drive 24/7 autonomous backup active! (Works even when your MacBook is OFF)"
 }
 
 cmd_ssh() {
@@ -242,11 +374,12 @@ case "${1:-}" in
   errors)         cmd_errors ;;
   deploy)         cmd_deploy ;;
   health)         cmd_health ;;
-  pull-backup)    cmd_pull_backup ;;
-  restore-backup) cmd_restore_backup "${2:-}" ;;
+  pull-backup)    cmd_pull_backup "${2:-full}" "${3:-}" ;;
+  restore-backup) cmd_restore_backup "${2:-}" "${3:-all}" ;;
+  gdrive-setup)   cmd_gdrive_setup ;;
   ssh)            cmd_ssh ;;
   *)
-    bold "MoonshotX-Pulse v2.0 VM7 Control"
-    echo "Usage: $0 {status|start|stop|restart|logs|errors|deploy|health|pull-backup|restore-backup|ssh}"
+    bold "MoonshotX Suite VM7 Control & DR"
+    echo "Usage: $0 {status|start|stop|restart|logs|errors|deploy|health|pull-backup [full|diff]|restore-backup [path] [all|pulse|forex|hedgefund]|gdrive-setup|ssh}"
     ;;
 esac
