@@ -5,6 +5,8 @@ import asyncio
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from trading.regime_engine import REGIME_WEIGHTS_US, RegimeEngineUS
 from trading.strategies.base import StrategySignal
 from trading.strategies.breakout import BreakoutStrategy, _atr_wilder, _wilder_rsi_series
@@ -16,6 +18,11 @@ from trading.strategies.short_breakdown import ShortBreakdownStrategy
 from trading.strategies.vwap_reclaim import VwapReclaimStrategy
 
 _ET = ZoneInfo("America/New_York")
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_regime_weights(monkeypatch):
+    monkeypatch.delenv("REGIME_WEIGHT_OVERRIDES_JSON", raising=False)
 
 
 class _FakeBroker:

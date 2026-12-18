@@ -28,14 +28,8 @@ class RegimeEngineUS:
         self.regime_manager = regime_manager
         self.REGIME_WEIGHTS_US = REGIME_WEIGHTS_US
         self.overrides: dict[str, dict[str, float]] = {}
-        raw_ov = os.environ.get("REGIME_WEIGHT_OVERRIDES_JSON", "").strip()
-        if raw_ov:
-            try:
-                parsed = json.loads(raw_ov)
-                if isinstance(parsed, dict):
-                    self.overrides = parsed
-            except Exception:
-                pass
+        self._env_override_raw: str = ""
+        self._env_overrides: dict[str, dict[str, float]] = {}
         self.pods = {
             "breakout": BreakoutStrategy(),
             "vwap_reclaim": VwapReclaimStrategy(),
@@ -45,6 +39,20 @@ class RegimeEngineUS:
             "short_breakdown": ShortBreakdownStrategy(),
         }
 
+    def _load_env_overrides(self) -> dict[str, dict[str, float]]:
+        raw_ov = os.environ.get("REGIME_WEIGHT_OVERRIDES_JSON", "").strip()
+        if raw_ov != self._env_override_raw:
+            self._env_override_raw = raw_ov
+            self._env_overrides = {}
+            if raw_ov:
+                try:
+                    parsed = json.loads(raw_ov)
+                    if isinstance(parsed, dict):
+                        self._env_overrides = parsed
+                except Exception:
+                    pass
+        return self._env_overrides
+
     def set_runtime_weight_overrides(self, overrides: dict):
         self.overrides = overrides
 
@@ -52,6 +60,9 @@ class RegimeEngineUS:
         key = (regime or "neutral").lower()
         if key in self.overrides:
             return self.overrides[key]
+        env_ov = self._load_env_overrides()
+        if key in env_ov:
+            return env_ov[key]
         return self.REGIME_WEIGHTS_US.get(key, {})
 
     async def _run_pod(self, name: str, ticker: str, data_broker, md: dict | None) -> StrategySignal | None:

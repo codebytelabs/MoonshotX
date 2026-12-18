@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from swarm.advice import SwarmAdvice
 from trading.hybrid_regime import _fetch_technical_data
 from trading.loop import TradingLoop
 from trading.regime_engine import REGIME_WEIGHTS_US, RegimeEngineUS
@@ -140,3 +141,25 @@ async def test_premarket_still_runs_morning_brief_when_zero_slots():
     mock_mb.assert_awaited_once()
     db.morning_briefs.insert_one.assert_awaited_once()
     scanner.get_top_candidates.assert_not_called()  # still skipped queueing when 0 slots
+
+
+def test_swarm_advice_parses_bare_nested_json_without_markdown_fences():
+    bare_json = json.dumps({
+        "verdict": "proceed_reduced",
+        "confidence_adjust": -0.05,
+        "conviction": "medium",
+        "thesis_long": "VWAP reclaim supported by 2.4x RVOL and +0.38R TimeMachine.",
+        "thesis_short": "Choppy regime increases whipsaw risk.",
+        "risk_gates_triggered": [],
+        "scenarios": [
+            {"label": "base", "probability": 0.6, "outcome": "Grinds to 1.5R"},
+            {"label": "bull", "probability": 0.25, "outcome": "Hits 2.0R"},
+            {"label": "bear", "probability": 0.15, "outcome": "Stops out"},
+        ],
+        "citations": [],
+    }, indent=2)
+    adv = SwarmAdvice.from_text(bare_json, preset="pretrade_committee_compact", run_id="t1", cost_usd=0.0028, latency_ms=3000)
+    assert adv.verdict == "proceed_reduced"
+    assert adv.conviction == "medium"
+    assert adv.confidence_adjust == pytest.approx(-0.05)
+    assert len(adv.scenarios) == 3

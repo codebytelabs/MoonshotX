@@ -93,26 +93,46 @@ class SwarmAdvice:
 
 
 def _extract_json(text: str) -> dict:
-    """Extract first JSON block from LLM text."""
-    # Try code fence first
-    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    """Extract JSON dict (including nested objects like scenarios) from LLM text."""
+    if not text:
+        return {}
+    stripped = text.strip()
+
+    # 1. Direct bare JSON (most common when prompt asks for strict JSON)
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+
+    # 2. Markdown code fence (greedy inside fence so nested braces stay intact)
+    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
     if m:
         try:
-            return json.loads(m.group(1))
+            obj = json.loads(m.group(1))
+            if isinstance(obj, dict):
+                return obj
         except json.JSONDecodeError:
             pass
-    # Try bare JSON object
-    m = re.search(r"\{[^{}]*\"verdict\"[^{}]*\}", text, re.DOTALL)
-    if m:
+
+    # 3. Balanced JSON object scan via JSONDecoder.raw_decode
+    decoder = json.JSONDecoder()
+    first_dict: dict | None = None
+    pos = 0
+    while True:
+        start = text.find("{", pos)
+        if start == -1:
+            break
         try:
-            return json.loads(m.group(0))
+            obj, end = decoder.raw_decode(text, start)
+            if isinstance(obj, dict):
+                if "verdict" in obj:
+                    return obj
+                if first_dict is None:
+                    first_dict = obj
+            pos = end
         except json.JSONDecodeError:
-            pass
-    # Last resort: find last { ... }
-    last = text.rfind("{")
-    if last != -1:
-        try:
-            return json.loads(text[last:])
-        except json.JSONDecodeError:
-            pass
-    return {}
+            pos = start + 1
+    return first_dict or {}
