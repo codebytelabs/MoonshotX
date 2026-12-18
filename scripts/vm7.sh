@@ -185,9 +185,19 @@ cmd_pull_backup() {
   bold "Creating & pulling VM7 daily disaster-recovery backup -> ${dest_dir}"
   remote "${BOT_DIR}/scripts/vm7_backup_snapshot.sh"
 
-  rsync -avz -e "ssh ${SSH_OPTS}" \
+  local attempt=1
+  local max_attempts=3
+  until rsync -avz --partial -e "ssh ${SSH_OPTS} -o ServerAliveInterval=15 -o ServerAliveCountMax=3" \
     "${VM_USER}@${VM_HOST}:${BOT_DIR}/backups/latest/" \
-    "${dest_dir}/"
+    "${dest_dir}/"; do
+    if [ "${attempt}" -ge "${max_attempts}" ]; then
+      red "Backup rsync failed after ${max_attempts} attempts"
+      return 1
+    fi
+    attempt=$((attempt + 1))
+    yellow "Transient rsync failure — retrying (${attempt}/${max_attempts})..."
+    sleep 3
+  done
 
   ln -sfn "${dest_dir}" "${LOCAL_BACKUP_ROOT}/latest"
 

@@ -132,8 +132,10 @@ class RiskManager:
         """How many candidates the scanner should evaluate per cycle."""
         p = _get_profile(regime)
         max_pos = self.max_positions(regime, portfolio_value, reversal_day=reversal_day)
+        if max_pos <= 0:
+            return 0
         mult = p["scan_mult"] + (0.5 if reversal_day else 0.0)
-        return max(5, int(max_pos * mult))
+        return max(12, int(max_pos * mult))
 
     def can_add_position(
         self, regime: str, open_count: int, portfolio_value: float = 0, reversal_day: bool = False,

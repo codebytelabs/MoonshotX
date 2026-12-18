@@ -10,7 +10,7 @@ from datetime import datetime, timezone, date, timedelta
 from trading import timemachine, timezone_calendar
 from trading.bayesian_engine import time_bucket_for
 from trading.position_manager import PositionManager
-from trading.correlation import can_add_to_sector, get_concentration_summary
+from trading.correlation import can_add_to_sector, get_concentration_summary, get_sector
 from trading.earnings import is_in_blackout
 from trading.momentum import confirm_intraday_momentum, confirm_short_momentum
 from trading.morning_brief import run_morning_brief, normalize_pick_tickers, picks_to_set
@@ -90,6 +90,7 @@ class TradingLoop:
         self._swarm_cost_date: date = None
         self._swarm_budget_logged_date: date = None
         self._flash_halt_until = None
+        self._flash_halt_last_log = None
 
     async def run(self, state):
         """Main loop — runs every 60s while state.is_running is True."""
@@ -109,6 +110,69 @@ class TradingLoop:
                 logger.error(f"Loop cycle error: {e}")
             await asyncio.sleep(60)
         logger.info("Trading loop stopped")
+
+    def _build_swarm_inputs(
+        self,
+        ticker: str,
+        md: dict,
+        regime: str,
+        regime_data: dict,
+        conviction: float,
+        direction: str = "LONG",
+        setup_type: str = "invent",
+        mech=None,
+        tm=None,
+    ) -> dict:
+        price = float(md.get("price") or (getattr(mech, "entry_price", 0.0) if mech else 0.0) or 0.0)
+        entry_p = float(getattr(mech, "entry_price", price) if mech else price)
+        stop_p = float(getattr(mech, "stop_loss", 0.0) if mech else 0.0)
+        tp_p = float(getattr(mech, "take_profit", 0.0) if mech else 0.0)
+        risk = abs(entry_p - stop_p) if stop_p > 0 else 0.0
+        reward = abs(tp_p - entry_p) if tp_p > 0 else 0.0
+        rr = f"{reward / risk:.2f}R" if (risk > 0 and reward > 0) else "ATR-managed"
+
+        if tm is not None and getattr(tm, "ok", False):
+            tm_summary = (
+                f"passed={tm.passed}, E[R]={tm.expected_r:+.2f}, edge={tm.edge_pp:+.1%}, "
+                f"target_prob={tm.target_prob:.0%}, stop_prob={tm.stop_prob:.0%}, sessions={tm.n_sessions}"
+            )
+        else:
+            tm_summary = "n/a (fail-open)"
+
+        sector = md.get("sector") or get_sector(ticker)
+        if ticker in self._brief_top_picks:
+            brief_bias = "top_pick"
+        elif ticker in self._brief_avoid:
+            brief_bias = "avoid_longs"
+        else:
+            brief_bias = "neutral"
+
+        ens_conf = regime_data.get("ensemble_confidence", regime_data.get("confidence", 0.75))
+        return {
+            "ticker": ticker,
+            "price": round(price, 2),
+            "entry_price": round(entry_p, 2),
+            "stop_loss": round(stop_p, 2) if stop_p > 0 else "ATR",
+            "take_profit": round(tp_p, 2) if tp_p > 0 else "2.0R",
+            "rr_ratio": rr,
+            "regime": regime,
+            "regime_confidence": round(float(ens_conf or 0.75), 2),
+            "vix": round(float(md.get("vix", regime_data.get("vix", 20.0)) or 20.0), 2),
+            "fear_greed": round(float(md.get("fear_greed", regime_data.get("fear_greed", 50.0)) or 50.0), 1),
+            "conviction": round(float(conviction or 0.5), 3),
+            "ta_score": int(md.get("ta_score", 50) or 50),
+            "rsi": round(float(md.get("rsi", 50.0) or 50.0), 1),
+            "ema_bullish": bool(md.get("ema_bullish", False)),
+            "vol_ratio": round(float(md.get("volume_ratio", 1.0) or 1.0), 2),
+            "mom5": round(float(md.get("momentum_5d", 0.0) or 0.0), 2),
+            "atr_pct": round(float(md.get("atr_pct", 0.0) or 0.0), 2),
+            "sector": sector,
+            "days_to_earnings": int(md.get("days_to_earnings", 99) or 99),
+            "setup_type": setup_type,
+            "direction": direction,
+            "timemachine_summary": tm_summary,
+            "brief_bias": brief_bias,
+        }
 
     def _get_pretrade_preset(self):
         preferred = os.environ.get("SWARM_PRETRADE_PRESET", "").strip()
@@ -422,10 +486,26 @@ class TradingLoop:
         last_eq = float(account.get("last_equity", portfolio_value) or portfolio_value)
         flash_tripped, flash_reason = await self._check_flash_crash(regime, equity, last_eq)
         if flash_tripped:
-            await self._handle_flash_crash(flash_reason)
+            already_halted = bool(self._flash_halt_until and datetime.now(timezone.utc) < self._flash_halt_until)
+            if already_halted:
+                open_pos = await self.broker.get_positions()
+                has_longs = any(p.get("side", "long") != "short" for p in (open_pos or []))
+                if has_longs:
+                    await self._handle_flash_crash(flash_reason)
+                else:
+                    now_ts = time.monotonic()
+                    if self._flash_halt_last_log is None or (now_ts - self._flash_halt_last_log) >= 900:
+                        self._flash_halt_last_log = now_ts
+                        logger.warning(f"[FLASH HALT] Still active ({flash_reason}) — flat on longs, managing positions only")
+                    await self.position_mgr.manage_positions(regime)
+            else:
+                await self._handle_flash_crash(flash_reason)
             return
         if self._flash_halt_until and datetime.now(timezone.utc) < self._flash_halt_until:
-            logger.warning(f"[FLASH HALT] Active until {self._flash_halt_until.strftime('%H:%M')} UTC — managing existing positions only")
+            now_ts = time.monotonic()
+            if self._flash_halt_last_log is None or (now_ts - self._flash_halt_last_log) >= 900:
+                self._flash_halt_last_log = now_ts
+                logger.warning(f"[FLASH HALT] Active until {self._flash_halt_until.strftime('%H:%M')} UTC — managing existing positions only")
             await self.position_mgr.manage_positions(regime)
             return
 
@@ -555,7 +635,8 @@ class TradingLoop:
         for ticker in candidates:
             if ticker in open_tickers:
                 continue
-            if ticker in self._brief_avoid:
+            is_brief_avoid = ticker in self._brief_avoid
+            if is_brief_avoid and not can_short:
                 logger.info(f"Brief avoid {ticker}: on today's morning brief avoid list")
                 continue
             sector_ok, sector_reason = can_add_to_sector(ticker, open_positions, regime)
@@ -583,7 +664,9 @@ class TradingLoop:
                 is_short_mech = mech_dir == "short"
                 if is_short_mech and not can_short:
                     continue
-                if not is_short_mech and not can_long:
+                if not is_short_mech and (not can_long or is_brief_avoid):
+                    if is_brief_avoid:
+                        logger.info(f"Brief avoid {ticker}: blocking LONG mechanical signal")
                     continue
 
                 if ticker in self._brief_top_picks:
@@ -603,7 +686,7 @@ class TradingLoop:
                 side = "sell" if is_short_mech else "buy"
                 direction = "SHORT" if is_short_mech else "LONG"
 
-                # Swarm veto-only for mechanical (prefer pretrade_committee_v2)
+                # Swarm veto-only for mechanical (prefer compact/v2 with full quant context)
                 vetoed = False
                 advice_or_none = None
                 preset = self._get_pretrade_preset()
@@ -611,18 +694,17 @@ class TradingLoop:
                     try:
                         advice_or_none = await self._run_swarm(
                             preset=preset,
-                            inputs={
-                                "ticker": ticker,
-                                "price": md.get("price", mech.entry_price),
-                                "regime": regime,
-                                "regime_confidence": regime_data.get("confidence", 0.5),
-                                "conviction": mech.confidence,
-                                "atr_pct": md.get("atr_pct", 0),
-                                "sector": md.get("sector", "unknown"),
-                                "days_to_earnings": md.get("days_to_earnings", 99),
-                                "setup_type": mech.setup_type,
-                                "direction": direction,
-                            },
+                            inputs=self._build_swarm_inputs(
+                                ticker=ticker,
+                                md=md,
+                                regime=regime,
+                                regime_data=regime_data,
+                                conviction=mech.confidence,
+                                direction=direction,
+                                setup_type=mech.setup_type,
+                                mech=mech,
+                                tm=tm,
+                            ),
                             timeout_seconds=None,
                         )
                         if getattr(advice_or_none, "verdict", None) == "veto":
@@ -667,7 +749,7 @@ class TradingLoop:
                     )
                 continue  # mechanical path handled — skip invent queue
 
-            if not can_long:
+            if not can_long or is_brief_avoid:
                 continue
 
             # Invent path: Bayesian pre-filter then Swarm APPROVE
@@ -702,16 +784,15 @@ class TradingLoop:
             preset = self._get_pretrade_preset()
             if preset:
                 async def _eval_candidate(c_payload):
-                    inputs = {
-                        "ticker": c_payload["ticker"],
-                        "price": c_payload["md"].get("price", 0),
-                        "regime": regime,
-                        "regime_confidence": regime_data.get("confidence", 0.5),
-                        "conviction": c_payload["bayesian_score"],
-                        "atr_pct": c_payload["md"].get("atr_pct", 0),
-                        "sector": c_payload["md"].get("sector", "unknown"),
-                        "days_to_earnings": c_payload["md"].get("days_to_earnings", 99),
-                    }
+                    inputs = self._build_swarm_inputs(
+                        ticker=c_payload["ticker"],
+                        md=c_payload["md"],
+                        regime=regime,
+                        regime_data=regime_data,
+                        conviction=c_payload["bayesian_score"],
+                        direction="LONG",
+                        setup_type="invent",
+                    )
                     advice = await self._run_swarm(preset=preset, inputs=inputs, timeout_seconds=None)
                     dec = self._bayesian_decide(c_payload["md"], swarm_advice=advice)
                     final_decision = "APPROVE" if dec.get("action") in ("proceed", "proceed_reduced") else "REJECT"
@@ -1094,9 +1175,6 @@ class TradingLoop:
             open_count = len(open_positions)
             max_pos = self.risk.max_positions(regime, portfolio_value)
             slots_available = max(0, max_pos - open_count)
-            if slots_available == 0:
-                logger.info("[PRE-MARKET] No slots available — skipping scan")
-                return
 
             today = datetime.now(timezone.utc).date()
 
@@ -1165,9 +1243,12 @@ class TradingLoop:
             self._brief_avoid = brief_avoid
             self._brief_avoid_date = today
 
-            # If brief says sit_out, don't queue anything
+            # If brief says sit_out or no slots are open, stop after persisting Morning Brief
             if brief_stance == "sit_out":
                 logger.warning("[PRE-MARKET] Morning brief says SIT OUT — no entries queued")
+                return
+            if slots_available == 0:
+                logger.info("[PRE-MARKET] Morning brief saved; 0 slots available — skipping candidate queue")
                 return
 
             # ── STEP 2: Get candidates (boost top_picks, cap list) ────────────
@@ -1226,16 +1307,15 @@ class TradingLoop:
             results = []
             if preset:
                 async def _eval_pm_candidate(c_payload):
-                    inputs = {
-                        "ticker": c_payload["ticker"],
-                        "price": c_payload["md"].get("price", 0),
-                        "regime": regime,
-                        "regime_confidence": regime_data.get("confidence", 0.5),
-                        "conviction": c_payload["bayesian_score"],
-                        "atr_pct": c_payload["md"].get("atr_pct", 0),
-                        "sector": c_payload["md"].get("sector", "unknown"),
-                        "days_to_earnings": c_payload["md"].get("days_to_earnings", 99),
-                    }
+                    inputs = self._build_swarm_inputs(
+                        ticker=c_payload["ticker"],
+                        md=c_payload["md"],
+                        regime=regime,
+                        regime_data=regime_data,
+                        conviction=c_payload["bayesian_score"],
+                        direction="LONG",
+                        setup_type="premarket",
+                    )
                     advice = await self._run_swarm(preset=preset, inputs=inputs, timeout_seconds=None)
                     
                     # Merge SwarmAdvice into Bayesian prior

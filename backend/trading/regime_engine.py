@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 
 from trading.strategies.base import StrategySignal
 from trading.strategies.breakout import BreakoutStrategy
@@ -26,6 +28,14 @@ class RegimeEngineUS:
         self.regime_manager = regime_manager
         self.REGIME_WEIGHTS_US = REGIME_WEIGHTS_US
         self.overrides: dict[str, dict[str, float]] = {}
+        raw_ov = os.environ.get("REGIME_WEIGHT_OVERRIDES_JSON", "").strip()
+        if raw_ov:
+            try:
+                parsed = json.loads(raw_ov)
+                if isinstance(parsed, dict):
+                    self.overrides = parsed
+            except Exception:
+                pass
         self.pods = {
             "breakout": BreakoutStrategy(),
             "vwap_reclaim": VwapReclaimStrategy(),

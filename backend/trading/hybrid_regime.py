@@ -116,12 +116,12 @@ def _fetch_technical_data() -> dict:
     else:
         trend = "neutral"
 
-    # Volatility state
-    if atr_percentile > 80:
+    # Volatility state (92nd+ percentile = true crash-level vol)
+    if atr_percentile >= 92:
         vol_state = "extreme"
-    elif atr_percentile > 60:
+    elif atr_percentile >= 65:
         vol_state = "high"
-    elif atr_percentile > 40:
+    elif atr_percentile >= 40:
         vol_state = "normal"
     else:
         vol_state = "low"
@@ -132,13 +132,18 @@ def _fetch_technical_data() -> dict:
     elif trend == "bullish" and vol_state in ("high", "extreme"):
         tech_regime = "neutral"  # bull but volatile = caution
     elif trend == "neutral":
-        tech_regime = "choppy" if vol_state in ("high", "extreme") else "neutral"
+        if vol_state == "extreme":
+            tech_regime = "choppy"
+        elif vol_state == "high" and current_rsi < 50.0:
+            tech_regime = "choppy"
+        else:
+            tech_regime = "neutral"
     elif trend == "bearish" and vol_state in ("low", "normal"):
         tech_regime = "fear"
-    elif trend == "bearish" and vol_state == "high":
-        tech_regime = "bear_mode"
-    elif trend == "bearish" and vol_state == "extreme":
+    elif trend == "bearish" and pct_from_sma < -6.0 and vol_state == "extreme" and current_rsi < 35.0:
         tech_regime = "extreme_fear"
+    elif trend == "bearish" and vol_state in ("high", "extreme"):
+        tech_regime = "bear_mode"
     else:
         tech_regime = "neutral"
 

@@ -61,14 +61,18 @@ INTL_INDICES = {
     "^AXJO":  "ASX 200 (Australia)",
 }
 MACRO_INDICATORS = {
-    "^VIX":  "VIX (fear index)",
-    "GC=F":  "Gold futures",
-    "CL=F":  "Crude oil futures",
-    "DX=F":  "US Dollar index",
-    "^TNX":  "10-yr Treasury yield",
+    "^VIX":     "VIX (fear index)",
+    "GC=F":     "Gold futures",
+    "CL=F":     "Crude oil futures",
+    "DX-Y.NYB": "US Dollar index (DXY)",
+    "^TNX":     "10-yr Treasury yield",
 }
 NEWS_TICKERS = ["SPY", "QQQ", "^VIX"]     # pull headlines from these
 MAX_HEADLINES = 10                          # headlines per ticker (deduplicated)
+_NEWS_RSS_URLS = [
+    "https://feeds.finance.yahoo.com/rss/2.0/headline?s=SPY,QQQ,^VIX&region=US&lang=en-US",
+    "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
+]
 
 
 # ── Data gathering ────────────────────────────────────────────────────────────
@@ -85,8 +89,32 @@ def _fetch_price(symbol: str) -> dict | None:
         return None
 
 
+def _fetch_rss_headlines(limit: int = 16) -> list[str]:
+    """Fallback RSS headline fetch (Yahoo Finance + CNBC market news) using stdlib only."""
+    import urllib.request
+    import xml.etree.ElementTree as ET
+
+    seen: set[str] = set()
+    titles: list[str] = []
+    for url in _NEWS_RSS_URLS:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                root = ET.fromstring(resp.read())
+            for el in root.findall(".//item/title"):
+                title = (el.text or "").strip()
+                if title and title not in seen:
+                    seen.add(title)
+                    titles.append(title)
+                    if len(titles) >= limit:
+                        return titles
+        except Exception:
+            continue
+    return titles
+
+
 def _fetch_news(symbols: list[str]) -> list[str]:
-    """Pull recent deduplicated headlines from yfinance."""
+    """Pull recent deduplicated headlines from yfinance with RSS fallback."""
     seen   = set()
     result = []
     for sym in symbols:
@@ -102,6 +130,11 @@ def _fetch_news(symbols: list[str]) -> list[str]:
                     result.append(title)
         except Exception:
             pass
+    if len(result) < 5:
+        for title in _fetch_rss_headlines(limit=16):
+            if title not in seen:
+                seen.add(title)
+                result.append(title)
     return result[:20]   # cap total headlines
 
 
