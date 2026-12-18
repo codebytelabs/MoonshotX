@@ -121,6 +121,8 @@ cmd_deploy() {
     --exclude 'frontend/.env*' \
     --exclude '__pycache__' \
     --exclude 'backups' \
+    --exclude 'mongo-data' \
+    --exclude 'logs' \
     --exclude 'data/agent_runs/*' \
     --exclude 'data/memory/*' \
     --exclude 'data/sessions.db*' \
