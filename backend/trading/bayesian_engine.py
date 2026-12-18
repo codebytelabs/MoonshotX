@@ -21,6 +21,8 @@ SETUP_PRIORS_US = {
     "mean_reversion": 0.42,
     "consolidation_breakout": 0.60,
     "earnings_drift": 0.54,
+    "short_breakdown": 0.56,
+    "vwap_reclaim": 0.57,
     "neutral": 0.48,
 }
 

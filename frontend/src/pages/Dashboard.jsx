@@ -537,6 +537,38 @@ export default function Dashboard() {
                   </div>
                 </div>
               ))}
+              {perf?.fill_reconciliation?.reconciled_count > 0 && (
+                <div
+                  data-testid="fill-reconciliation-badge"
+                  style={{
+                    marginTop: 12,
+                    paddingTop: 10,
+                    borderTop: '1px solid var(--border)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    fontFamily: 'JetBrains Mono',
+                    fontSize: 9,
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  <span style={{
+                    padding: '2px 6px',
+                    border: '1px solid rgba(0,255,135,0.3)',
+                    background: 'rgba(0,255,135,0.06)',
+                    color: 'var(--success)',
+                    letterSpacing: '0.08em',
+                  }}>
+                    {`FILL VERIFIED (${perf.fill_reconciliation.reconciled_count})`}
+                  </span>
+                  <span>
+                    {perf.fill_reconciliation.avg_exit_slippage_bps != null
+                      ? `SLIP ${perf.fill_reconciliation.avg_exit_slippage_bps >= 0 ? '+' : ''}${Number(perf.fill_reconciliation.avg_exit_slippage_bps).toFixed(1)} bps`
+                      : 'BROKER FILLS'}
+                  </span>
+                </div>
+              )}
             </div>
           ) : (
             <div style={{ color: 'var(--text-muted)', fontSize: 12, fontFamily: 'JetBrains Mono' }}>LOADING...</div>
@@ -577,6 +609,12 @@ export default function Dashboard() {
               ) : (
                 positions.map(pos => {
                   const pnlPos = n(pos.unrealized_pnl) >= 0;
+                  const tags = pos.catalyst_tags || [];
+                  const hasPead = Boolean(pos.pead_catalyst || tags.some(t => String(t).startsWith('PEAD')));
+                  const has8k = Boolean(pos.has_8k || tags.some(t => String(t).startsWith('8-K')));
+                  const has13d = Boolean(pos.has_13d || tags.some(t => String(t).includes('13D')));
+                  const buzzZ = Number(pos.buzz_z || 0);
+                  const hasBuzz = buzzZ >= 1.5;
                   return (
                     <tr
                       key={pos.ticker}
@@ -585,7 +623,21 @@ export default function Dashboard() {
                       style={{ borderBottom: '1px solid rgba(255,255,255,0.04)', cursor: 'pointer' }}
                     >
                       <td style={{ padding: '10px 14px' }}>
-                        <span style={{ fontFamily: 'JetBrains Mono', fontWeight: 700, fontSize: 13 }}>{pos.ticker}</span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                          <span style={{ fontFamily: 'JetBrains Mono', fontWeight: 700, fontSize: 13 }}>{pos.ticker}</span>
+                          {hasPead && (
+                            <span style={{ fontSize: 8, fontFamily: 'JetBrains Mono', padding: '1px 4px', border: '1px solid rgba(0,255,135,0.35)', background: 'rgba(0,255,135,0.08)', color: 'var(--success)' }}>PEAD</span>
+                          )}
+                          {has8k && (
+                            <span style={{ fontSize: 8, fontFamily: 'JetBrains Mono', padding: '1px 4px', border: '1px solid rgba(255,204,0,0.35)', background: 'rgba(255,204,0,0.08)', color: '#FFCC00' }}>8-K</span>
+                          )}
+                          {has13d && (
+                            <span style={{ fontSize: 8, fontFamily: 'JetBrains Mono', padding: '1px 4px', border: '1px solid rgba(191,90,242,0.4)', background: 'rgba(191,90,242,0.10)', color: '#BF5AF2' }}>13D</span>
+                          )}
+                          {hasBuzz && (
+                            <span title={`Social buzz z=${buzzZ.toFixed(2)}`} style={{ fontSize: 8, fontFamily: 'JetBrains Mono', padding: '1px 4px', border: '1px solid rgba(255,149,0,0.4)', background: 'rgba(255,149,0,0.10)', color: '#FF9500' }}>BUZZ</span>
+                          )}
+                        </div>
                       </td>
                       <td style={{ padding: '10px 14px' }}>
                         <span style={{

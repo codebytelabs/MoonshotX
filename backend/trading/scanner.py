@@ -3,6 +3,7 @@ import asyncio
 import logging
 import math
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
@@ -81,6 +82,10 @@ _DISCOVERY_CACHE: Dict = {}
 _DISCOVERY_TTL = 900             # universe discovery refresh: 15 min
 _NASDAQ_UNIVERSE_CACHE: Dict = {}
 _NASDAQ_UNIVERSE_TTL = 86400     # Nasdaq Trader directory cache: 24h
+_SPY_BENCHMARK_CACHE: Dict = {}
+_SPY_BENCHMARK_TTL = 600         # SPY benchmark return cache: 10 min
+_SPY_BENCHMARK_ERR_TTL = 60      # brief cooldown when offline/error
+_SPY_LOCK = threading.Lock()
 
 _NASDAQ_SYMDIR_BASE = "https://www.nasdaqtrader.com/dynamic/SymDir"
 _COMMON_SYMBOL_RE = re.compile(r"^[A-Z]{1,5}(?:\.[A-Z])?$")
@@ -254,6 +259,54 @@ def classify_daily_setup(hist: pd.DataFrame) -> str:
     return "none"
 
 
+def _safe_float(v, default: float = 0.0) -> float:
+    try:
+        fv = float(v)
+        return default if (math.isnan(fv) or math.isinf(fv)) else fv
+    except (TypeError, ValueError):
+        return default
+
+
+def _get_spy_benchmark_returns() -> tuple[float, float]:
+    """Return cached (spy_1d_ret, spy_5d_ret) as decimal returns, fetching SPY once per 10m."""
+    now = datetime.now(timezone.utc)
+    with _SPY_LOCK:
+        updated_at = _SPY_BENCHMARK_CACHE.get("updated_at")
+        ttl = _SPY_BENCHMARK_ERR_TTL if _SPY_BENCHMARK_CACHE.get("is_error") else _SPY_BENCHMARK_TTL
+        if isinstance(updated_at, datetime) and (now - updated_at).total_seconds() < ttl:
+            return (
+                float(_SPY_BENCHMARK_CACHE.get("spy_1d_ret", 0.0)),
+                float(_SPY_BENCHMARK_CACHE.get("spy_5d_ret", 0.0)),
+            )
+
+        spy_1d = 0.0
+        spy_5d = 0.0
+        is_error = False
+        try:
+            hist = yf.Ticker("SPY").history(period="1mo", interval="1d")
+            if hist is not None and not hist.empty and "Close" in hist.columns and len(hist) >= 2:
+                close = hist["Close"]
+                c_now = _safe_float(close.iloc[-1], 0.0)
+                c_prev = _safe_float(close.iloc[-2], 0.0)
+                if c_prev > 0 and c_now > 0:
+                    spy_1d = _safe_float((c_now - c_prev) / c_prev, 0.0)
+                if len(close) >= 5:
+                    c_5 = _safe_float(close.iloc[-5], 0.0)
+                    if c_5 > 0 and c_now > 0:
+                        spy_5d = _safe_float((c_now - c_5) / c_5, 0.0)
+            else:
+                is_error = True
+        except Exception as e:
+            logger.debug(f"SPY benchmark fetch failed (fallback 0.0): {e}")
+            is_error = True
+
+        _SPY_BENCHMARK_CACHE["spy_1d_ret"] = spy_1d
+        _SPY_BENCHMARK_CACHE["spy_5d_ret"] = spy_5d
+        _SPY_BENCHMARK_CACHE["is_error"] = is_error
+        _SPY_BENCHMARK_CACHE["updated_at"] = now
+        return spy_1d, spy_5d
+
+
 def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
     try:
         t = yf.Ticker(ticker)
@@ -265,6 +318,8 @@ def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
         volume = hist["Volume"]
 
         price = float(close.iloc[-1])
+        prev_close = float(close.iloc[-2]) if len(close) >= 2 else float(close.iloc[-1])
+        open_today = float(hist["Open"].iloc[-1]) if "Open" in hist else float(close.iloc[-1])
 
         mom_5d = float((close.iloc[-1] - close.iloc[-5]) / close.iloc[-5]) if len(close) >= 5 else 0.0
         mom_20d = float((close.iloc[-1] - close.iloc[0]) / close.iloc[0]) if len(close) >= 20 else 0.0
@@ -290,20 +345,21 @@ def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
         atr = float(tr.rolling(14).mean().iloc[-1]) if len(tr) >= 14 else float(tr.mean())
         atr_pct = atr / price if price > 0 else 0.0
 
-        gap_pct = float((close.iloc[-1] - close.iloc[-2]) / close.iloc[-2]) if len(close) >= 2 else 0.0
+        gap_pct = float((open_today - prev_close) / prev_close) if (len(close) >= 2 and prev_close > 0) else 0.0
+        stock_1d_ret = float((price - prev_close) / prev_close) if (len(close) >= 2 and prev_close > 0) else 0.0
 
         # Sanitize NaN/Inf
-        def _safe(v, default=0.0):
-            return default if (isinstance(v, float) and (math.isnan(v) or math.isinf(v))) else v
-
-        price = _safe(price, 0.0)
-        mom_5d = _safe(mom_5d, 0.0)
-        mom_20d = _safe(mom_20d, 0.0)
-        vol_ratio = _safe(vol_ratio, 1.0)
-        rsi = _safe(rsi, 50.0)
-        atr = _safe(atr, 0.0)
-        atr_pct = _safe(atr_pct, 0.0)
-        gap_pct = _safe(gap_pct, 0.0)
+        price = _safe_float(price, 0.0)
+        prev_close = _safe_float(prev_close, price)
+        open_today = _safe_float(open_today, price)
+        mom_5d = _safe_float(mom_5d, 0.0)
+        mom_20d = _safe_float(mom_20d, 0.0)
+        vol_ratio = _safe_float(vol_ratio, 1.0)
+        rsi = _safe_float(rsi, 50.0)
+        atr = _safe_float(atr, 0.0)
+        atr_pct = _safe_float(atr_pct, 0.0)
+        gap_pct = _safe_float(gap_pct, 0.0)
+        stock_1d_ret = _safe_float(stock_1d_ret, 0.0)
 
         if price <= 0 or price < _MIN_PRICE:
             return {"ticker": ticker, "error": f"price ${price:.2f} below minimum ${_MIN_PRICE}"}
@@ -314,7 +370,7 @@ def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
             min_vol = 20_000_000
         elif regime == "bull":
             min_vol = 5_000_000
-            
+
         avg_dollar_vol = avg_vol * price
         if avg_dollar_vol < min_vol:
             return {"ticker": ticker, "error": f"avg dollar vol ${avg_dollar_vol/1e6:.1f}M below ${min_vol/1e6:.0f}M min for regime {regime}"}
@@ -322,8 +378,25 @@ def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
         if abs(mom_5d) > _MAX_MOM_5D:
             return {"ticker": ticker, "error": f"5d momentum {mom_5d*100:.0f}% exceeds ±{_MAX_MOM_5D*100:.0f}% cap"}
 
+        # Relative strength vs SPY (cached 10m; neutral 0.0 if SPY benchmark unavailable)
+        if ticker.upper() == "SPY":
+            spy_1d_ret, spy_5d_ret = stock_1d_ret, mom_5d
+            rs_vs_spy_1d = 0.0
+            rs_vs_spy_5d = 0.0
+            rs_5d_dec = 0.0
+        else:
+            spy_1d_ret, spy_5d_ret = _get_spy_benchmark_returns()
+            if _SPY_BENCHMARK_CACHE.get("is_error"):
+                rs_vs_spy_1d = 0.0
+                rs_vs_spy_5d = 0.0
+                rs_5d_dec = 0.0
+            else:
+                rs_vs_spy_1d = round((stock_1d_ret - spy_1d_ret) * 100, 2)
+                rs_vs_spy_5d = round((mom_5d - spy_5d_ret) * 100, 2)
+                rs_5d_dec = mom_5d - spy_5d_ret
+
         is_bear_regime = regime in ("fear", "extreme_fear", "bear_mode")
-        
+
         if is_bear_regime:
             # Bear regime: reward bearish momentum and bearish trends
             rsi_score = 1.0 if 35 <= rsi <= 60 else (0.6 if 30 <= rsi <= 65 else 0.2)
@@ -340,21 +413,59 @@ def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
         gap_contrib = min(2.0, abs(gap_pct * 10))
         atr_ok = atr_pct >= 0.005
 
-        bayesian_score = round(0.3 * rsi_score + 0.25 * vol_score + 0.25 * mom_score + 0.20 * trend_score, 3)
-        composite = round(
-            0.25 * mom_score + 0.25 * vol_score + 0.20 * gap_contrib + 0.30 * rsi_score, 3
+        rs_adj = max(-0.08, min(0.08, -rs_5d_dec if is_bear_regime else rs_5d_dec))
+
+        bayesian_score = round(
+            max(0.0, min(1.0, 0.3 * rsi_score + 0.25 * vol_score + 0.25 * mom_score + 0.20 * trend_score + rs_adj)),
+            3,
         )
-        
+        composite = round(
+            max(0.0, 0.25 * mom_score + 0.25 * vol_score + 0.20 * gap_contrib + 0.30 * rsi_score + rs_adj),
+            3,
+        )
+
         # prefer ETFs in defensive strategies
         if regime in ("fear", "extreme_fear", "bear_mode") and ticker in ("XLP", "XLV", "GLD", "TLT"):
             bayesian_score += 0.2
             composite += 0.2
 
+        # O(1) merge of cached SEC catalysts and social buzz (non-blocking, safe if absent)
+        catalyst_info: dict = {}
+        try:
+            from trading.catalysts import get_ticker_catalyst
+            cat = get_ticker_catalyst(ticker)
+            if isinstance(cat, dict):
+                catalyst_info = cat
+        except Exception:
+            pass
+
+        buzz_info: dict = {}
+        try:
+            from trading.buzz import get_ticker_buzz
+            bz = get_ticker_buzz(ticker)
+            if isinstance(bz, dict):
+                buzz_info = bz
+        except Exception:
+            pass
+
+        has_8k = bool(catalyst_info.get("has_8k", False))
+        has_13d = bool(catalyst_info.get("has_13d", False))
+        pead_catalyst = bool(catalyst_info.get("pead_catalyst") or catalyst_info.get("has_pead", False))
+        negative_8k = bool(catalyst_info.get("negative_8k", False))
+        has_sec_catalyst = pead_catalyst or has_8k or has_13d
+        if has_sec_catalyst and (not negative_8k or is_bear_regime):
+            composite = round(composite + 0.08, 3)
+
         return {
             "ticker": ticker,
             "price": round(price, 2),
+            "prev_close": round(prev_close, 2),
+            "open_price": round(open_today, 2),
+            "gap_pct": round(gap_pct * 100, 2),
             "momentum_5d": round(mom_5d * 100, 2),
             "momentum_20d": round(mom_20d * 100, 2),
+            "rs_vs_spy_1d": rs_vs_spy_1d,
+            "rs_vs_spy_5d": rs_vs_spy_5d,
             "volume_ratio": round(vol_ratio, 2),
             "rsi": round(rsi, 1),
             "ema_bullish": ema_bullish,
@@ -364,6 +475,15 @@ def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
             "bayesian_score": bayesian_score,
             "composite_score": composite,
             "daily_setup": classify_daily_setup(hist),
+            "has_8k": has_8k,
+            "has_13d": has_13d,
+            "pead_catalyst": pead_catalyst,
+            "negative_8k": negative_8k,
+            "catalyst_tags": list(catalyst_info.get("catalyst_tags") or []),
+            "buzz_z": float(buzz_info.get("buzz_z", 0.0) or 0.0),
+            "buzz_mentions": int(buzz_info.get("mentions", 0) or 0),
+            "buzz_rank": buzz_info.get("rank"),
+            "buzz_tag": str(buzz_info.get("buzz_tag") or "quiet"),
             "source": "scan",
             "error": None,
         }
@@ -414,11 +534,45 @@ class UniverseScanner:
             except Exception as e:
                 logger.warning(f"Alpaca screener discovery failed: {e}")
 
+        # Pre-warm SPY benchmark once before parallel per-stock scans
+        await asyncio.to_thread(_get_spy_benchmark_returns)
+
         # ── Source 2: Broad watchlist quick-scan for volume/momentum ───────
         # Fetch data for all broad watchlist stocks, keep those with
         # volume_ratio > 1.3 OR positive 5d momentum
         watchlist_hot = await self._quick_scan_watchlist(regime)
         discovered.update(watchlist_hot)
+
+        # ── Source 3: Cached SEC 8-K / 13D / PEAD catalyst tickers ─────────
+        catalyst_hot: List[str] = []
+        try:
+            from trading.catalysts import get_all_cached_catalysts
+            raw_cats = get_all_cached_catalysts()
+            cat_items = (
+                [({"ticker": k, **v} if isinstance(v, dict) else {"ticker": k}) for k, v in raw_cats.items()]
+                if isinstance(raw_cats, dict)
+                else (list(raw_cats) if isinstance(raw_cats, list) else [])
+            )
+            candidate_syms: List[str] = []
+            for item in cat_items:
+                if not isinstance(item, dict):
+                    continue
+                sym = str(item.get("ticker") or item.get("symbol") or "").strip().upper()
+                if not sym or sym in discovered or not _is_tradeable_ticker(sym):
+                    continue
+                if item.get("has_8k") or item.get("has_13d") or item.get("pead_catalyst") or item.get("has_pead"):
+                    candidate_syms.append(sym)
+            if candidate_syms:
+                cat_checks = await asyncio.gather(
+                    *[asyncio.to_thread(_fetch_stock_data, sym, regime) for sym in candidate_syms[:30]],
+                    return_exceptions=True,
+                )
+                for res in cat_checks:
+                    if isinstance(res, dict) and res.get("error") is None:
+                        catalyst_hot.append(res["ticker"])
+                        discovered.add(res["ticker"])
+        except Exception as e:
+            logger.debug(f"Catalyst universe discovery skipped: {e}")
 
         self._dynamic_universe = sorted(discovered)
         self._last_discovery = now
@@ -428,6 +582,7 @@ class UniverseScanner:
             "from_alpaca_active": len(alpaca_actives[:30]),
             "from_alpaca_movers": len(alpaca_movers[:20]),
             "from_watchlist_scan": len(watchlist_hot),
+            "from_sec_catalysts": len(catalyst_hot),
             "updated_at": now.isoformat(),
         }
         logger.info(
@@ -473,6 +628,7 @@ class UniverseScanner:
             return cached["data"][:n]
 
         universe = await self._discover_universe(regime)
+        await asyncio.to_thread(_get_spy_benchmark_returns)
         logger.info(f"Scanning {len(universe)} stocks...")
 
         results = await asyncio.gather(

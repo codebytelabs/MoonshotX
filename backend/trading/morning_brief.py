@@ -174,14 +174,98 @@ async def gather_overnight_intel(data_broker) -> dict:
             elif sym in MACRO_INDICATORS:
                 macro_data[f"{sym} ({MACRO_INDICATORS[sym]})"] = entry
 
+    sec_catalysts: list[dict] = []
+    try:
+        from trading.catalysts import get_all_cached_catalysts
+        raw_cats = get_all_cached_catalysts()
+        if isinstance(raw_cats, dict):
+            sec_catalysts = [
+                {"ticker": k, **v} if isinstance(v, dict) else {"ticker": str(k)}
+                for k, v in raw_cats.items()
+            ]
+        elif isinstance(raw_cats, list):
+            sec_catalysts = [c for c in raw_cats if isinstance(c, dict)]
+    except Exception:
+        sec_catalysts = []
+
+    social_buzz: list[dict] = []
+    try:
+        from trading.buzz import get_top_buzz_tickers
+        top_buzz = get_top_buzz_tickers(8)
+        if isinstance(top_buzz, list):
+            social_buzz = [b for b in top_buzz if isinstance(b, dict)]
+    except Exception:
+        social_buzz = []
+
     return {
         "us_futures":      futures_data,
         "intl_indices":    intl_data,
         "macro_indicators": macro_data,
         "headlines":       headlines if isinstance(headlines, list) else [],
         "pre_market_movers": top_movers if isinstance(top_movers, list) else [],
+        "sec_catalysts":   sec_catalysts,
+        "social_buzz":     social_buzz,
         "fetched_at":      datetime.now(timezone.utc).isoformat(),
     }
+
+
+def _format_sec_catalysts(raw_catalysts) -> str:
+    """Format cached SEC 8-K / 13D / PEAD catalyst records concisely for prompts."""
+    items: list[dict] = []
+    if isinstance(raw_catalysts, dict):
+        items = [
+            {"ticker": k, **v} if isinstance(v, dict) else {"ticker": str(k)}
+            for k, v in raw_catalysts.items()
+        ]
+    elif isinstance(raw_catalysts, list):
+        items = [c for c in raw_catalysts if isinstance(c, dict)]
+
+    lines: list[str] = []
+    for item in items[:10]:
+        sym = str(item.get("ticker") or item.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        tags: list[str] = []
+        if item.get("has_8k"):
+            tags.append("neg-8K" if item.get("negative_8k") else "8-K")
+        if item.get("has_13d"):
+            tags.append("13D")
+        if item.get("pead_catalyst") or item.get("has_pead"):
+            tags.append("PEAD")
+        for extra in (item.get("catalyst_tags") or []):
+            if str(extra) not in tags:
+                tags.append(str(extra))
+        tag_str = ",".join(tags) if tags else "FILING"
+        summary = (
+            item.get("headline")
+            or item.get("summary")
+            or item.get("title")
+            or item.get("description")
+            or ""
+        )
+        summary = str(summary).strip()
+        lines.append(f"  • {sym} [{tag_str}]" + (f": {summary[:120]}" if summary else ""))
+    return "\n".join(lines) if lines else "  No cached SEC catalysts"
+
+
+def _format_social_buzz(raw_buzz) -> str:
+    """Format top social buzz movers concisely for prompts."""
+    if not isinstance(raw_buzz, list) or not raw_buzz:
+        return "  No cached social buzz data"
+    lines: list[str] = []
+    for item in raw_buzz[:8]:
+        if not isinstance(item, dict):
+            continue
+        sym = str(item.get("ticker") or item.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        z = float(item.get("buzz_z", 0.0) or 0.0)
+        mentions = int(item.get("mentions", 0) or 0)
+        rank = item.get("rank")
+        tag = str(item.get("buzz_tag") or "quiet")
+        rank_str = f"#{rank}" if rank is not None else "-"
+        lines.append(f"  • {sym}: z={z:+.2f} | mentions={mentions} | rank={rank_str} | {tag}")
+    return "\n".join(lines) if lines else "  No cached social buzz data"
 
 
 # ── LLM analysis ──────────────────────────────────────────────────────────────
@@ -209,6 +293,8 @@ def _build_brief_prompt(intel: dict, regime_data: dict, watchlist: list[str]) ->
     news_block = "\n".join(f"  • {h}" for h in headlines[:12]) if headlines else "  No headlines available"
     movers_block = ", ".join(movers[:10]) if movers else "N/A"
     watchlist_str = ", ".join(watchlist[:30]) if watchlist else "N/A"
+    sec_block = _format_sec_catalysts(intel.get("sec_catalysts", []))
+    buzz_block = _format_social_buzz(intel.get("social_buzz", []))
 
     return f"""You are the pre-market intelligence analyst for MoonshotX, an intraday momentum trading bot.
 Market opens in ~15 minutes. Produce a crisp morning brief from the data below.
@@ -230,6 +316,12 @@ Regime: {current_reg}  |  VIX: {vix}  |  Fear & Greed: {fg}
 
 === OVERNIGHT NEWS HEADLINES ===
 {news_block}
+
+=== SEC CATALYSTS (8-K / 13D / PEAD) ===
+{sec_block}
+
+=== SOCIAL BUZZ VELOCITY ===
+{buzz_block}
 
 === OUR WATCHLIST (evaluate these for today) ===
 {watchlist_str}
@@ -280,8 +372,12 @@ async def run_morning_brief(
             chg = vals.get("chg_pct", 0)
             logger.info(f"[MORNING BRIEF] {label}: {name} {chg:+.2f}%")
 
-    logger.info(f"[MORNING BRIEF] Headlines: {len(intel.get('headlines', []))} | "
-                f"Pre-market movers: {len(intel.get('pre_market_movers', []))}")
+    logger.info(
+        f"[MORNING BRIEF] Headlines: {len(intel.get('headlines', []))} | "
+        f"Pre-market movers: {len(intel.get('pre_market_movers', []))} | "
+        f"SEC catalysts: {len(intel.get('sec_catalysts', []))} | "
+        f"Social buzz: {len(intel.get('social_buzz', []))}"
+    )
 
     # Prepare inputs for SwarmEngine
     def fmt_table(data: dict) -> str:
@@ -308,6 +404,8 @@ async def run_morning_brief(
         "futures_data": futures_data,
         "movers_data": movers_data,
         "headlines_data": headlines_data,
+        "sec_catalysts_data": _format_sec_catalysts(intel.get("sec_catalysts", [])),
+        "social_buzz_data": _format_social_buzz(intel.get("social_buzz", [])),
         "watchlist_data": watchlist_data,
         "regime": f"Regime: {current_reg} | VIX: {vix} | Fear&Greed: {fg}",
     }

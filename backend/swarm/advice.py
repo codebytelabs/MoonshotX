@@ -25,6 +25,7 @@ class SwarmAdvice:
     latency_ms: int
     scenarios: list[dict] = field(default_factory=list)
     citations: list[str] = field(default_factory=list)
+    parse_ok: bool = True
 
     def to_dict(self) -> dict:
         return {
@@ -41,6 +42,7 @@ class SwarmAdvice:
             "latency_ms": self.latency_ms,
             "scenarios": list(self.scenarios),
             "citations": list(self.citations),
+            "parse_ok": self.parse_ok,
         }
 
     @classmethod
@@ -54,26 +56,36 @@ class SwarmAdvice:
             risk_gates_triggered=[], monitor_keys=[],
             cost_usd=0.0, latency_ms=0,
             scenarios=[], citations=[],
+            parse_ok=True,
         )
 
     @classmethod
     def from_text(cls, text: str, preset: str, run_id: str, cost_usd: float, latency_ms: int) -> "SwarmAdvice":
         """Parse a SwarmAdvice from LLM text output (expects JSON block)."""
         data = _extract_json(text)
+        parse_ok = bool(data)
         verdict = data.get("verdict", "wait")
         if verdict not in ("proceed", "proceed_reduced", "veto", "wait"):
             verdict = "wait"
         conviction = data.get("conviction", "low")
         if conviction not in ("high", "medium", "low"):
             conviction = "low"
-        confidence_adjust = float(data.get("confidence_adjust", 0.0))
+        try:
+            confidence_adjust = float(data.get("confidence_adjust") or 0.0)
+        except (TypeError, ValueError):
+            confidence_adjust = 0.0
         confidence_adjust = max(-0.5, min(0.5, confidence_adjust))
-        scenarios = list(data.get("scenarios", []))
+        raw_scenarios = data.get("scenarios", [])
+        scenarios = list(raw_scenarios) if isinstance(raw_scenarios, list) else []
         if scenarios:
-            prob_sum = sum(s.get("probability", 0.0) for s in scenarios)
-            base_prob = next((s.get("probability", 0.0) for s in scenarios if s.get("label") == "base"), 0.0)
+            prob_sum = sum(s.get("probability", 0.0) for s in scenarios if isinstance(s, dict))
+            base_prob = next((s.get("probability", 0.0) for s in scenarios if isinstance(s, dict) and s.get("label") == "base"), 0.0)
             if abs(prob_sum - 1.0) > 0.01 or base_prob < 0.50:
                 scenarios = []
+        raw_gates = data.get("risk_gates_triggered", [])
+        gates = list(raw_gates) if isinstance(raw_gates, list) else []
+        if not parse_ok and "swarm_parse_error" not in gates:
+            gates.append("swarm_parse_error")
 
         return cls(
             preset=preset,
@@ -83,12 +95,13 @@ class SwarmAdvice:
             conviction=conviction,
             thesis_long=str(data.get("thesis_long", text[:300])),
             thesis_short=str(data.get("thesis_short", "")),
-            risk_gates_triggered=list(data.get("risk_gates_triggered", [])),
-            monitor_keys=list(data.get("monitor_keys", [])),
+            risk_gates_triggered=gates,
+            monitor_keys=list(data.get("monitor_keys", [])) if isinstance(data.get("monitor_keys"), list) else [],
             cost_usd=cost_usd,
             latency_ms=latency_ms,
             scenarios=scenarios,
-            citations=list(data.get("citations", [])),
+            citations=list(data.get("citations", [])) if isinstance(data.get("citations"), list) else [],
+            parse_ok=parse_ok,
         )
 
 

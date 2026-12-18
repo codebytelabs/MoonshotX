@@ -6,6 +6,7 @@ Emits a SwarmAdvice at the end.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 import uuid
 from typing import Any
@@ -126,6 +127,41 @@ class SwarmEngine:
                 cost_usd=total_cost,
                 latency_ms=latency_ms,
             )
+            if (
+                (not advice.parse_ok or "swarm_parse_error" in advice.risk_gates_triggered)
+                and getattr(preset, "advice_schema_version", 1) != "raw"
+                and final_text.strip()
+                and (budget_usd - total_cost) > 0
+            ):
+                repaired = await self._attempt_json_repair(
+                    final_text=final_text,
+                    preset_name=preset.name,
+                    run_id=run_id,
+                    t0=t0,
+                    prior_cost=total_cost,
+                )
+                if repaired is not None:
+                    total_cost = repaired.cost_usd
+                    latency_ms = repaired.latency_ms
+                    if repaired.parse_ok:
+                        advice = repaired
+                    else:
+                        advice = SwarmAdvice(
+                            preset=advice.preset,
+                            run_id=advice.run_id,
+                            verdict=advice.verdict,
+                            confidence_adjust=advice.confidence_adjust,
+                            conviction=advice.conviction,
+                            thesis_long=advice.thesis_long,
+                            thesis_short=advice.thesis_short,
+                            risk_gates_triggered=advice.risk_gates_triggered,
+                            monitor_keys=advice.monitor_keys,
+                            cost_usd=total_cost,
+                            latency_ms=latency_ms,
+                            scenarios=advice.scenarios,
+                            citations=advice.citations,
+                            parse_ok=False,
+                        )
 
         if getattr(preset, "advice_schema_version", 1) == "raw":
             return final_text
@@ -135,6 +171,58 @@ class SwarmEngine:
             f"verdict={advice.verdict} cost=${total_cost:.4f} latency={latency_ms}ms"
         )
         return advice
+
+    async def _attempt_json_repair(
+        self,
+        final_text: str,
+        preset_name: str,
+        run_id: str,
+        t0: float,
+        prior_cost: float,
+    ) -> SwarmAdvice | None:
+        """One fast schema-repair LLM call (max_tokens=512, 8s timeout) when CRO output lacks valid JSON."""
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Extract and rewrite the provided pre-trade risk assessment STRICTLY as one valid JSON object "
+                    "matching SwarmAdvice v2 with keys: verdict ('proceed'|'proceed_reduced'|'veto'|'wait'), "
+                    "confidence_adjust (float in [-0.5, 0.5]), conviction ('high'|'medium'|'low'), "
+                    "thesis_long, thesis_short, risk_gates_triggered (array), scenarios (array), citations (array). "
+                    "Output raw JSON only."
+                ),
+            },
+            {"role": "user", "content": final_text[:3000]},
+        ]
+        try:
+            async with asyncio.timeout(8):
+                chat_fn = getattr(self._chat, "chat", None)
+                complete_fn = getattr(self._chat, "complete", None)
+                if complete_fn is not None and not inspect.iscoroutinefunction(chat_fn) and callable(complete_fn):
+                    resp = complete_fn(messages, max_tokens=512)
+                    if inspect.isawaitable(resp):
+                        resp = await resp
+                elif chat_fn is not None and callable(chat_fn):
+                    resp = chat_fn(messages, temperature=0.0, max_tokens=512)
+                    if inspect.isawaitable(resp):
+                        resp = await resp
+                else:
+                    return None
+        except (asyncio.TimeoutError, Exception) as exc:
+            logger.warning(f"[swarm] JSON repair failed for preset='{preset_name}' run_id={run_id}: {exc}")
+            return None
+
+        repair_text = resp if isinstance(resp, str) else str(getattr(resp, "text", getattr(resp, "content", "")) or "")
+        repair_cost = 0.0 if isinstance(resp, str) else float(getattr(resp, "cost_usd", 0.0) or 0.0)
+        new_cost = prior_cost + repair_cost
+        new_latency = int((time.monotonic() - t0) * 1000)
+        return SwarmAdvice.from_text(
+            text=repair_text,
+            preset=preset_name,
+            run_id=run_id,
+            cost_usd=new_cost,
+            latency_ms=new_latency,
+        )
 
     async def _run_task(
         self,

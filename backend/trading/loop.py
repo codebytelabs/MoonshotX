@@ -12,6 +12,22 @@ from trading.bayesian_engine import time_bucket_for
 from trading.position_manager import PositionManager
 from trading.correlation import can_add_to_sector, get_concentration_summary, get_sector
 from trading.earnings import is_in_blackout
+try:
+    from trading.earnings import get_days_to_earnings
+except ImportError:
+    get_days_to_earnings = None
+try:
+    from trading import catalysts
+except ImportError:
+    catalysts = None
+try:
+    from trading import buzz
+except ImportError:
+    buzz = None
+try:
+    from trading.fill_reconciler import reconcile_closed_fills_from_broker
+except ImportError:
+    reconcile_closed_fills_from_broker = None
 from trading.momentum import confirm_intraday_momentum, confirm_short_momentum
 from trading.morning_brief import run_morning_brief, normalize_pick_tickers, picks_to_set
 from trading.market_compare import log_daily_comparison
@@ -91,6 +107,9 @@ class TradingLoop:
         self._swarm_budget_logged_date: date = None
         self._flash_halt_until = None
         self._flash_halt_last_log = None
+        self._last_intel_refresh = None
+        self._intel_refresh_task = None
+        self._last_fill_reconcile = None
 
     async def run(self, state):
         """Main loop — runs every 60s while state.is_running is True."""
@@ -148,6 +167,50 @@ class TradingLoop:
             brief_bias = "neutral"
 
         ens_conf = regime_data.get("ensemble_confidence", regime_data.get("confidence", 0.75))
+
+        raw_dte = md.get("days_to_earnings")
+        if raw_dte is None:
+            dte_fn = get_days_to_earnings
+            if dte_fn is None:
+                try:
+                    from trading.earnings import get_days_to_earnings as _dte_fn
+                    dte_fn = _dte_fn
+                except ImportError:
+                    dte_fn = None
+            if dte_fn is not None and not inspect.iscoroutinefunction(dte_fn):
+                try:
+                    raw_dte = dte_fn(ticker)
+                except Exception:
+                    raw_dte = None
+        days_to_earnings = int(raw_dte) if raw_dte is not None else 99
+
+        sec_catalysts = md.get("sec_catalysts")
+        if not sec_catalysts:
+            sec_parts = []
+            if md.get("has_8k"):
+                items = md.get("items_8k") or []
+                tag = f"8-K({','.join(str(x) for x in items)})" if items else "8-K"
+                if md.get("negative_8k"):
+                    tag += "[NEG]"
+                sec_parts.append(tag)
+            if md.get("has_13d"):
+                sec_parts.append("13D")
+            sec_catalysts = "+".join(sec_parts) if sec_parts else "none"
+
+        pead_raw = md.get("pead_catalyst")
+        if isinstance(pead_raw, str) and pead_raw:
+            pead_catalyst = pead_raw
+        elif pead_raw or md.get("earnings_beat"):
+            surp = md.get("eps_surprise_pct")
+            pead_catalyst = f"beat({float(surp):+.1f}%)" if surp is not None else "yes"
+        else:
+            pead_catalyst = "none"
+
+        buzz_z = round(float(md.get("buzz_z", 0.0) or 0.0), 2)
+        buzz_gate = str(md.get("buzz_gate") or "normal")
+        rs_vs_spy_1d = round(float(md.get("rs_vs_spy_1d", 0.0) or 0.0), 2)
+        rs_vs_spy_5d = round(float(md.get("rs_vs_spy_5d", 0.0) or 0.0), 2)
+
         return {
             "ticker": ticker,
             "price": round(price, 2),
@@ -167,11 +230,17 @@ class TradingLoop:
             "mom5": round(float(md.get("momentum_5d", 0.0) or 0.0), 2),
             "atr_pct": round(float(md.get("atr_pct", 0.0) or 0.0), 2),
             "sector": sector,
-            "days_to_earnings": int(md.get("days_to_earnings", 99) or 99),
+            "days_to_earnings": days_to_earnings,
             "setup_type": setup_type,
             "direction": direction,
             "timemachine_summary": tm_summary,
             "brief_bias": brief_bias,
+            "sec_catalysts": sec_catalysts,
+            "pead_catalyst": pead_catalyst,
+            "buzz_z": buzz_z,
+            "buzz_gate": buzz_gate,
+            "rs_vs_spy_1d": rs_vs_spy_1d,
+            "rs_vs_spy_5d": rs_vs_spy_5d,
         }
 
     def _get_pretrade_preset(self):
@@ -243,9 +312,187 @@ class TradingLoop:
 
         self._swarm_cost_today += float(getattr(advice, "cost_usd", 0.0) or 0.0)
         gates = getattr(advice, "risk_gates_triggered", None) or []
-        if cache_key is not None and "swarm_api_unavailable" not in gates and "swarm_timeout" not in gates:
+        parse_ok = getattr(advice, "parse_ok", True) is not False
+        if (
+            cache_key is not None
+            and parse_ok
+            and "swarm_api_unavailable" not in gates
+            and "swarm_timeout" not in gates
+            and "swarm_parse_error" not in gates
+        ):
             self._swarm_verdict_cache[cache_key] = (time.monotonic(), cur_price, advice)
         return advice
+
+    def _get_catalysts_mod(self):
+        if catalysts is not None:
+            return catalysts
+        try:
+            from trading import catalysts as _cat
+            return _cat
+        except ImportError:
+            return None
+
+    def _get_buzz_mod(self):
+        if buzz is not None:
+            return buzz
+        try:
+            from trading import buzz as _buzz
+            return _buzz
+        except ImportError:
+            return None
+
+    async def _refresh_intel_caches(self, tickers: list[str]) -> None:
+        cat_mod = self._get_catalysts_mod()
+        buzz_mod = self._get_buzz_mod()
+        if cat_mod is not None and hasattr(cat_mod, "refresh_intraday_catalysts"):
+            try:
+                res = cat_mod.refresh_intraday_catalysts(tickers)
+                if inspect.isawaitable(res):
+                    await asyncio.wait_for(res, timeout=10.0)
+            except Exception as exc:
+                logger.debug(f"[INTEL] Catalyst cache refresh error: {exc}")
+        if buzz_mod is not None and hasattr(buzz_mod, "refresh_buzz_cache"):
+            try:
+                res = buzz_mod.refresh_buzz_cache(tickers)
+                if inspect.isawaitable(res):
+                    await asyncio.wait_for(res, timeout=10.0)
+            except Exception as exc:
+                logger.debug(f"[INTEL] Buzz cache refresh error: {exc}")
+
+    async def _maybe_refresh_intel_caches(self, tickers: list[str], wait: bool = False) -> None:
+        """Throttled non-blocking catalyst & buzz cache refresh (blocking when wait=True in premarket)."""
+        if not tickers:
+            return
+        now = time.monotonic()
+        throttle_s = int(os.environ.get("INTEL_REFRESH_INTERVAL_SECONDS", "300") or "300")
+        if not wait and self._last_intel_refresh is not None and (now - self._last_intel_refresh) < throttle_s:
+            return
+        self._last_intel_refresh = now
+        ticker_list = list(tickers)
+        if wait:
+            try:
+                await asyncio.wait_for(self._refresh_intel_caches(ticker_list), timeout=15.0)
+            except Exception as exc:
+                logger.debug(f"[INTEL] Premarket refresh timeout/error: {exc}")
+            return
+        if self._intel_refresh_task is not None and not self._intel_refresh_task.done():
+            return
+
+        def _on_done(t: asyncio.Task) -> None:
+            self._intel_refresh_task = None
+            if not t.cancelled():
+                t.exception()
+
+        self._intel_refresh_task = asyncio.create_task(self._refresh_intel_caches(ticker_list))
+        self._intel_refresh_task.add_done_callback(_on_done)
+        await asyncio.sleep(0)
+
+    async def _enrich_md_with_intel(self, ticker: str, md: dict) -> dict:
+        """Merge cached catalyst (8-K/13D/PEAD), buzz Z-score, and days_to_earnings into md."""
+        cat_mod = self._get_catalysts_mod()
+        if cat_mod is not None and hasattr(cat_mod, "get_ticker_catalyst"):
+            try:
+                cat = cat_mod.get_ticker_catalyst(ticker)
+                if inspect.isawaitable(cat):
+                    cat = await cat
+                if isinstance(cat, dict):
+                    for key in (
+                        "pead_catalyst",
+                        "earnings_beat",
+                        "eps_surprise_pct",
+                        "has_8k",
+                        "items_8k",
+                        "has_13d",
+                        "negative_8k",
+                        "sec_catalysts",
+                        "catalyst_summary",
+                    ):
+                        if key in cat and cat[key] is not None:
+                            md[key] = cat[key]
+                    cat_dte = cat.get("days_to_earnings")
+                    if cat_dte is not None and (md.get("days_to_earnings") is None or cat_dte != 99):
+                        md["days_to_earnings"] = cat_dte
+            except Exception as exc:
+                logger.debug(f"[INTEL] get_ticker_catalyst({ticker}) failed: {exc}")
+
+        buzz_mod = self._get_buzz_mod()
+        if buzz_mod is not None and hasattr(buzz_mod, "get_ticker_buzz"):
+            try:
+                bz = buzz_mod.get_ticker_buzz(ticker)
+                if inspect.isawaitable(bz):
+                    bz = await bz
+                if isinstance(bz, dict):
+                    for key in ("buzz_z", "buzz_gate", "buzz_score", "buzz_tag"):
+                        if key in bz and bz[key] is not None:
+                            md[key] = bz[key]
+            except Exception as exc:
+                logger.debug(f"[INTEL] get_ticker_buzz({ticker}) failed: {exc}")
+
+        if md.get("days_to_earnings") is None:
+            dte_fn = get_days_to_earnings
+            if dte_fn is None:
+                try:
+                    from trading.earnings import get_days_to_earnings as _dte_fn
+                    dte_fn = _dte_fn
+                except ImportError:
+                    dte_fn = None
+            if dte_fn is not None:
+                try:
+                    dte = dte_fn(ticker)
+                    if inspect.isawaitable(dte):
+                        dte = await dte
+                    if dte is not None:
+                        md["days_to_earnings"] = int(dte)
+                except Exception:
+                    pass
+        return md
+
+    def _check_smart_buzz_gate(self, ticker: str, md: dict, direction: str) -> tuple[bool, float, str]:
+        """Run apply_smart_buzz_gate when available; returns (allow_entry, bounded_delta, reason)."""
+        buzz_mod = self._get_buzz_mod()
+        gate_fn = getattr(buzz_mod, "apply_smart_buzz_gate", None) if buzz_mod is not None else None
+        if gate_fn is None:
+            return True, 0.0, str(md.get("buzz_gate") or "normal")
+        try:
+            buzz_z = float(md.get("buzz_z", 0.0) or 0.0)
+            has_catalyst = bool(
+                md.get("pead_catalyst") or md.get("earnings_beat") or md.get("has_8k") or md.get("has_13d")
+            )
+            negative_8k = bool(md.get("negative_8k", False))
+            rsi = float(md.get("rsi", 50.0) or 50.0)
+            res = gate_fn(buzz_z, has_catalyst, negative_8k, rsi, direction)
+            if isinstance(res, dict):
+                allow = bool(res.get("allow_entry", True))
+                delta = float(res.get("score_delta", 0.0) or 0.0)
+                gate_name = str(res.get("gate") or res.get("reason") or "normal")
+                reason = str(res.get("reason") or gate_name)
+            else:
+                allow = bool(getattr(res, "allow_entry", True))
+                delta = float(getattr(res, "score_delta", 0.0) or 0.0)
+                gate_name = str(getattr(res, "gate", None) or getattr(res, "reason", None) or "normal")
+                reason = str(getattr(res, "reason", None) or gate_name)
+            delta = max(-0.06, min(0.06, delta))
+            md["buzz_gate"] = gate_name
+            return allow, delta, reason
+        except Exception as exc:
+            logger.debug(f"[BUZZ GATE] Error evaluating {ticker}: {exc} — fail-open")
+            return True, 0.0, str(md.get("buzz_gate") or "normal")
+
+    async def _reconcile_closed_fills(self) -> None:
+        """Reconcile exact broker exit fills & realized R-multiples into MongoDB."""
+        fn = reconcile_closed_fills_from_broker
+        if fn is None:
+            try:
+                from trading.fill_reconciler import reconcile_closed_fills_from_broker as _fn
+                fn = _fn
+            except ImportError:
+                fn = None
+        if fn is None:
+            return
+        try:
+            await fn(self.broker, self.db)
+        except Exception as exc:
+            logger.warning(f"[RECONCILE] Broker fill reconciliation failed: {exc}")
 
     async def _batch_filter_candidates(
         self,
@@ -616,6 +863,7 @@ class TradingLoop:
         if high_grade_mode:
             n_candidates = min(4 if self._reversal_active else 3, n_candidates)
         candidates = await self.scanner.get_top_candidates(n=n_candidates, min_bayesian=0.45)
+        await self._maybe_refresh_intel_caches(candidates)
         rev_tag = " REVERSAL" if self._reversal_active else ""
         logger.info(f"Scanning {len(candidates)}/{n_candidates} candidates (max_pos={max_pos}, regime={regime}, pv=${portfolio_value:,.0f}, high_grade={high_grade_mode}{rev_tag})")
 
@@ -656,6 +904,7 @@ class TradingLoop:
 
             composite = md.get("composite_score", 0.5)
             md["ta_score"] = min(100, max(0, int(composite * 100)))
+            await self._enrich_md_with_intel(ticker, md)
 
             # Mechanical pods first — owns entry (LONG or SHORT); TimeMachine + Swarm v2 + Bayesian gate
             mech = await find_mechanical_signal(ticker, self.data_broker, md, regime)
@@ -668,6 +917,18 @@ class TradingLoop:
                     if is_brief_avoid:
                         logger.info(f"Brief avoid {ticker}: blocking LONG mechanical signal")
                     continue
+
+                side = "sell" if is_short_mech else "buy"
+                direction = "SHORT" if is_short_mech else "LONG"
+                allow_buzz, buzz_delta, buzz_reason = self._check_smart_buzz_gate(ticker, md, direction)
+                if not allow_buzz:
+                    logger.info(
+                        f"[BUZZ GATE] BLOCK {ticker} ({direction} {mech.setup_type}): "
+                        f"{buzz_reason} (buzz_z={float(md.get('buzz_z', 0.0) or 0.0):.2f})"
+                    )
+                    continue
+                if buzz_delta != 0.0:
+                    mech.confidence = max(0.05, min(0.95, float(mech.confidence) + buzz_delta))
 
                 if ticker in self._brief_top_picks:
                     mech.confidence = min(0.95, mech.confidence + 0.03)
@@ -682,9 +943,6 @@ class TradingLoop:
                     continue
                 tm_dict = asdict(tm)
                 md["timemachine"] = tm_dict
-
-                side = "sell" if is_short_mech else "buy"
-                direction = "SHORT" if is_short_mech else "LONG"
 
                 # Swarm veto-only for mechanical (prefer compact/v2 with full quant context)
                 vetoed = False
@@ -751,6 +1009,17 @@ class TradingLoop:
 
             if not can_long or is_brief_avoid:
                 continue
+
+            allow_buzz, buzz_delta, buzz_reason = self._check_smart_buzz_gate(ticker, md, "LONG")
+            if not allow_buzz:
+                logger.info(
+                    f"[BUZZ GATE] BLOCK {ticker} (LONG invent): {buzz_reason} "
+                    f"(buzz_z={float(md.get('buzz_z', 0.0) or 0.0):.2f})"
+                )
+                continue
+            if buzz_delta != 0.0:
+                md["bayesian_score"] = max(0.05, min(0.95, float(md.get("bayesian_score", 0.5) or 0.5) + buzz_delta))
+                md["buzz_score_delta"] = buzz_delta
 
             # Invent path: Bayesian pre-filter then Swarm APPROVE
             prelim_dec = self._bayesian_decide(md)
@@ -1201,6 +1470,7 @@ class TradingLoop:
                 logger.info("[PRE-MARKET] Consumer: loaded shared brief — premarket entries come from signal bus at open")
                 return
 
+            await self._maybe_refresh_intel_caches(list(BROAD_WATCHLIST), wait=True)
             brief = await run_morning_brief(
                 data_broker=self.data_broker,
                 swarm_engine=self.swarm,
@@ -1282,6 +1552,7 @@ class TradingLoop:
                 md["fear_greed"] = regime_data.get("fear_greed", 50)
                 # Tag brief top picks for pipeline awareness
                 md["brief_top_pick"] = ticker in brief_top_picks
+                await self._enrich_md_with_intel(ticker, md)
                 bay_dec = self._bayesian_decide(md)
                 bay_post = float(bay_dec.get("posterior", md.get("bayesian_score", 0.5)) or 0.5)
                 min_pm_post = 0.50 if ticker in brief_top_picks else 0.58
@@ -1629,6 +1900,9 @@ class TradingLoop:
         except Exception as e:
             logger.error(f"[EOD] Self-improvement review failed: {e}")
 
+        # Reconcile exact broker exit fills before reading closed_today for Bayesian + postmortem
+        await self._reconcile_closed_fills()
+
         # Update Beta-Bayesian priors from today's closed trades & run postmortem_us once/day
         closed_today = []
         try:
@@ -1654,7 +1928,12 @@ class TradingLoop:
                 tb = time_bucket_for(created_dt) if created_dt else time_bucket_for()
                 risk = float(doc.get("initial_risk") or 0.0)
                 shares = abs(float(doc.get("shares") or doc.get("qty") or 0.0))
-                realized_r = (pnl / (risk * shares)) if (risk > 0 and shares > 0) else 0.0
+                if doc.get("realized_r") is not None:
+                    realized_r = float(doc["realized_r"])
+                elif risk > 0 and shares > 0:
+                    realized_r = pnl / (risk * shares)
+                else:
+                    realized_r = 0.0
                 if hasattr(self.bayesian, "record_outcome"):
                     self.bayesian.record_outcome(
                         setup_type, won=won, regime=pos_regime, time_bucket=tb, realized_r=realized_r,
@@ -1859,8 +2138,10 @@ class TradingLoop:
         # Mark closed positions and record realized PnL
         open_db_positions = await self.db.positions.find({"status": "open"}).to_list(None)
         today_et = timezone_calendar.now_et().date()
+        closed_any = False
         for db_pos in open_db_positions:
             if db_pos["ticker"] not in alpaca_symbols:
+                closed_any = True
                 await self.db.positions.update_one(
                     {"_id": db_pos["_id"]},
                     {"$set": {
@@ -1873,6 +2154,12 @@ class TradingLoop:
                 if created_dt and timezone_calendar.to_et(created_dt).date() == today_et:
                     if hasattr(self.risk, "record_day_trade"):
                         self.risk.record_day_trade()
+
+        now_mono = time.monotonic()
+        reconcile_due = self._last_fill_reconcile is None or (now_mono - self._last_fill_reconcile) >= 300
+        if closed_any or reconcile_due:
+            self._last_fill_reconcile = now_mono
+            await self._reconcile_closed_fills()
 
         self.broadcast({
             "type": "position_update",

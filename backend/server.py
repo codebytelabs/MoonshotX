@@ -386,6 +386,9 @@ async def get_positions():
             else {}
         )
 
+        from trading.catalysts import get_ticker_catalyst
+        from trading.buzz import get_ticker_buzz
+
         TRAIL_DISTANCE_PCT = 0.025
 
         result = []
@@ -439,6 +442,15 @@ async def get_positions():
                 current_r = 0.0
             setup_type = str(snap.get("setup_type") or db_pos.get("setup_type") or "neutral")
 
+            try:
+                cat = get_ticker_catalyst(symbol) if symbol else {}
+            except Exception:
+                cat = {}
+            try:
+                bz = get_ticker_buzz(symbol) if symbol else {}
+            except Exception:
+                bz = {}
+
             result.append({
                 "ticker": symbol,
                 "qty": int(float(p.get("qty", 0))),
@@ -462,6 +474,12 @@ async def get_positions():
                 "trailing_stop": trailing_stop,
                 "high_watermark": round(hwm, 2) if hwm > 0 else 0.0,
                 "decision_id": db_pos.get("decision_id"),
+                "catalyst_tags": list(cat.get("catalyst_tags") or []),
+                "pead_catalyst": bool(cat.get("pead_catalyst") or cat.get("earnings_beat", False)),
+                "has_8k": bool(cat.get("has_8k", False)),
+                "has_13d": bool(cat.get("has_13d", False)),
+                "buzz_z": round(float(bz.get("buzz_z", 0.0) or 0.0), 2),
+                "buzz_tag": str(bz.get("buzz_tag") or "quiet"),
             })
         return result
     except Exception as e:
@@ -487,6 +505,35 @@ async def get_regime():
 async def get_universe():
     _, _, _, scanner, _, _ = get_components()
     return await scanner.get_ranked(50)
+
+
+@api_router.get("/catalysts")
+async def get_catalysts(refresh: bool = False):
+    from trading import catalysts, buzz
+
+    if refresh:
+        tracked = list(getattr(_scanner, "_dynamic_universe", []) or [])[:30] if _scanner is not None else []
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(
+                    catalysts.refresh_intraday_catalysts(tickers=tracked or None, force=True),
+                    buzz.refresh_buzz_cache(tickers=tracked or None, force=True, include_news=False),
+                    return_exceptions=True,
+                ),
+                timeout=8.0,
+            )
+        except Exception as exc:
+            logger.warning(f"Catalyst/buzz refresh failed (non-fatal): {exc}")
+
+    cached_catalysts = catalysts.get_all_cached_catalysts()
+    top_buzz = buzz.get_top_buzz_tickers(15)
+    return {
+        "catalysts": cached_catalysts,
+        "catalyst_count": len(cached_catalysts),
+        "top_buzz": top_buzz,
+        "buzz_count": len(top_buzz),
+        "refreshed": bool(refresh),
+    }
 
 
 @api_router.get("/universe/discovery")
@@ -1014,13 +1061,23 @@ async def get_performance():
         total_gain = live_eq - initial_deposit
         unrealized_pnl = total_gain - overall_tr["total_pnl"]
 
-        # Aggregate closed DB trades by strategy pod (setup_type)
+        # Aggregate closed DB trades by strategy pod (setup_type) + fill reconciliation
         by_strategy_pod: Dict[str, dict] = {}
+        fill_reconciliation: Dict[str, Any] = {
+            "total_closed": 0,
+            "reconciled_count": 0,
+            "avg_exit_slippage_bps": None,
+            "pead_trades": 0,
+            "bracket_stops": 0,
+            "bracket_tps": 0,
+            "recent_trades": [],
+        }
         try:
             closed_docs = await db.positions.find(
                 {"status": "closed"},
                 {
                     "_id": 0,
+                    "ticker": 1,
                     "setup_type": 1,
                     "realized_pnl": 1,
                     "unrealized_pnl": 1,
@@ -1030,10 +1087,19 @@ async def get_performance():
                     "stop_loss": 1,
                     "shares": 1,
                     "qty": 1,
+                    "realized_pnl_source": 1,
+                    "exit_slippage_bps": 1,
+                    "close_reason": 1,
+                    "pead_catalyst": 1,
+                    "catalyst_tags": 1,
+                    "closed_at": 1,
                 },
             ).to_list(2000)
+            docs_list = list(closed_docs or [])
+            docs_list.sort(key=lambda d: str(d.get("closed_at") or ""), reverse=True)
+
             pod_buckets: Dict[str, list] = defaultdict(list)
-            for doc in closed_docs or []:
+            for doc in docs_list:
                 pod = str(doc.get("setup_type") or "neutral")
                 pod_buckets[pod].append(doc)
             for pod, docs in pod_buckets.items():
@@ -1068,6 +1134,57 @@ async def get_performance():
                     "profit_factor": pf,
                     "total_pnl": round(sum(pnls), 2),
                 }
+
+            reconciled_docs = [
+                d for d in docs_list if d.get("realized_pnl_source") == "broker_fill"
+            ]
+            slips = [
+                float(d["exit_slippage_bps"])
+                for d in reconciled_docs
+                if d.get("exit_slippage_bps") is not None
+            ]
+            pead_trades = 0
+            bracket_stops = 0
+            bracket_tps = 0
+            for d in docs_list:
+                setup = str(d.get("setup_type") or "").lower()
+                pead_raw = d.get("pead_catalyst")
+                tags = d.get("catalyst_tags") or []
+                is_pead = (
+                    setup == "earnings_drift"
+                    or (
+                        bool(pead_raw)
+                        and str(pead_raw).strip().lower() not in ("false", "none", "0", "")
+                    )
+                    or ("PEAD" in tags)
+                )
+                if is_pead:
+                    pead_trades += 1
+                reason = str(d.get("close_reason") or "").lower()
+                if reason == "bracket_stop":
+                    bracket_stops += 1
+                elif reason == "bracket_tp":
+                    bracket_tps += 1
+
+            fill_reconciliation = {
+                "total_closed": len(docs_list),
+                "reconciled_count": len(reconciled_docs),
+                "avg_exit_slippage_bps": round(sum(slips) / len(slips), 2) if slips else None,
+                "pead_trades": pead_trades,
+                "bracket_stops": bracket_stops,
+                "bracket_tps": bracket_tps,
+                "recent_trades": [
+                    {
+                        "ticker": d.get("ticker"),
+                        "setup_type": str(d.get("setup_type") or "neutral"),
+                        "realized_r": round(float(d["realized_r"]), 3) if d.get("realized_r") is not None else None,
+                        "exit_slippage_bps": round(float(d["exit_slippage_bps"]), 2) if d.get("exit_slippage_bps") is not None else None,
+                        "realized_pnl_source": d.get("realized_pnl_source"),
+                        "close_reason": d.get("close_reason"),
+                    }
+                    for d in docs_list[:20]
+                ],
+            }
         except Exception as pod_err:
             logger.warning(f"Failed aggregating by_strategy_pod: {pod_err}")
 
@@ -1093,6 +1210,7 @@ async def get_performance():
             "weekly":   combine(weekly_eq,  weekly_tr),
             "monthly":  combine(monthly_eq, monthly_tr),
             "by_strategy_pod": by_strategy_pod,
+            "fill_reconciliation": fill_reconciliation,
         }
 
     except Exception as e:
@@ -1108,6 +1226,15 @@ async def get_performance():
             "equity_curve": [], "equity_timestamps": [],
             "overall": empty, "daily": empty, "weekly": empty, "monthly": empty,
             "by_strategy_pod": {},
+            "fill_reconciliation": {
+                "total_closed": 0,
+                "reconciled_count": 0,
+                "avg_exit_slippage_bps": None,
+                "pead_trades": 0,
+                "bracket_stops": 0,
+                "bracket_tps": 0,
+                "recent_trades": [],
+            },
         }
 
 
