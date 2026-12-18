@@ -258,7 +258,9 @@ cmd_pull_backup() {
     ln -sfn "${dest_dir}" "${LOCAL_BACKUP_ROOT}/latest"
     # Safe Verify-Then-Delete: prune old fulls, legacy flat date dirs, and superseded diffs
     for old in "${full_root}"/*; do
-      [[ -d "${old}" && "$(basename "${old}")" != "${snap_name}" ]] && rm -rf "${old}"
+      if [[ -d "${old}" && "$(basename "${old}")" != "${snap_name}" ]]; then
+        rm -rf "${old}"
+      fi
     done
     rm -rf "${diff_root}"/*
     find "${LOCAL_BACKUP_ROOT}" -maxdepth 1 -type d -name '20*' -exec rm -rf {} + 2>/dev/null || true
@@ -267,7 +269,9 @@ cmd_pull_backup() {
     ln -sfn "${dest_dir}" "${LOCAL_BACKUP_ROOT}/latest"
     local today_prefix="${snap_name%%_*}"
     for old in "${diff_root}"/*; do
-      [[ -d "${old}" && "$(basename "${old}")" != "${today_prefix}"* ]] && rm -rf "${old}"
+      if [[ -d "${old}" && "$(basename "${old}")" != "${today_prefix}"* ]]; then
+        rm -rf "${old}"
+      fi
     done
   fi
 

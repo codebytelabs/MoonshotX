@@ -61,7 +61,9 @@ fi
 
 trap 'rm -rf "${STAGE}" "${STAGE}.enc"' EXIT
 mkdir -p "${STAGE}/pulse" "${STAGE}/forex" "${STAGE}/hedgefund"
-[[ "${MODE}" == "full" ]] && mkdir -p "${STAGE}/infra"
+if [[ "${MODE}" == "full" ]]; then
+  mkdir -p "${STAGE}/infra"
+fi
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -124,7 +126,9 @@ copy_file_if_changed() {
   fi
   mkdir -p "$(dirname "${dst}")"
   cp -a "${src}" "${dst}"
-  [[ -n "${perm}" ]] && chmod "${perm}" "${dst}"
+  if [[ -n "${perm}" ]]; then
+    chmod "${perm}" "${dst}"
+  fi
 }
 
 # ── 1. PULSE (MoonshotX-Pulse Intraday) ───────────────────────────────────────
@@ -195,7 +199,9 @@ if [[ "${MODE}" == "full" ]]; then
 fi
 
 BASE_FULL_NAME="$(basename "$(readlink -f "${DR_ROOT}/latest_full" 2>/dev/null || echo "${DAY_UTC}")")"
-[[ "${MODE}" == "full" ]] && BASE_FULL_NAME="${SNAP_NAME}"
+if [[ "${MODE}" == "full" ]]; then
+  BASE_FULL_NAME="${SNAP_NAME}"
+fi
 
 python3 - "${STAGE}" "${MODE}" "${SNAP_NAME}" "${TS_ISO}" "${BASE_FULL_NAME}" <<'PY'
 import hashlib, json, os, sys
