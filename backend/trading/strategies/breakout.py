@@ -177,8 +177,17 @@ class BreakoutStrategy:
 
         or_vols = [float(b.get("v") or 0) for b in or_bars if float(b.get("v") or 0) > 0]
         or_avg_v = sum(or_vols) / len(or_vols) if or_vols else 0.0
+        # After the opening hour (12+ session bars), also compare against rolling post-OR 10-bar
+        # baseline so mid-morning breakouts aren't choked by huge 09:30 ET opening volume spikes.
+        if len(active_sess) >= 12 and len(active_sess) > len(or_bars) + 1:
+            post_or_hist = active_sess[len(or_bars):-1][-10:]
+            prior_vols = [float(b.get("v") or 0) for b in post_or_hist if float(b.get("v") or 0) > 0]
+            roll_avg_v = sum(prior_vols) / len(prior_vols) if prior_vols else or_avg_v
+            vol_baseline = min(or_avg_v, roll_avg_v) if (or_avg_v > 0 and roll_avg_v > 0) else (or_avg_v or roll_avg_v)
+        else:
+            vol_baseline = or_avg_v
         last_v = float(last.get("v") or 0)
-        if or_avg_v > 0 and last_v < 1.5 * or_avg_v:
+        if vol_baseline > 0 and last_v < 1.5 * vol_baseline:
             return None
 
         fresh = last_c > or_high and prev_c <= or_high

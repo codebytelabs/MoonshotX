@@ -50,8 +50,14 @@ SWAP_MIN_CONVICTION = 0.95      # high-grade swap only for exceptional picks
 SWAP_MIN_LOSS_PCT = -0.005      # only swap out positions down >= 0.5%
 SWAP_MIN_HOLD_MIN = 45          # position must be open 45+ min before swap candidate
 MIN_ENTRY_CONVICTION = 0.58     # Phase1 rocket: lower floor; mechanical setups carry own conf
-MECH_BAYESIAN_MIN = 0.55        # mechanical setups skip the 0.70 invent wall
+MECH_BAYESIAN_MIN = 0.55        # mechanical setups skip the invent wall
 MECH_CHOPPY_CONV = 0.68         # choppy/fear: mechanical OK at setup conf (not 0.75 invent gate)
+MECH_SHORT_CONV = {             # align mechanical short gates with ShortBreakdown output (0.69-0.74)
+    "bear_mode": 0.68,
+    "fear": 0.68,
+    "choppy": 0.70,
+    "neutral": 0.72,
+}
 
 
 class TradingLoop:
@@ -1021,9 +1027,17 @@ class TradingLoop:
                 md["bayesian_score"] = max(0.05, min(0.95, float(md.get("bayesian_score", 0.5) or 0.5) + buzz_delta))
                 md["buzz_score_delta"] = buzz_delta
 
-            # Invent path: Bayesian pre-filter then Swarm APPROVE
-            prelim_dec = self._bayesian_decide(md)
-            min_post = 0.85 if high_grade_mode else 0.70
+            # Invent path: boost TA score for positive catalysts / strong RS, then Bayesian pre-filter
+            ta_adj = int(md.get("ta_score", 50) or 50)
+            if float(md.get("rs_vs_spy_1d", 0.0) or 0.0) >= 1.0:
+                ta_adj += 4
+            if md.get("pead_catalyst") or (md.get("has_8k") and not md.get("negative_8k")):
+                ta_adj += 6
+            md["ta_score"] = min(100, max(0, ta_adj))
+
+            prelim_md = {**md, "setup_type": md.get("setup_type") or "invent"}
+            prelim_dec = self._bayesian_decide(prelim_md)
+            min_post = 0.65 if high_grade_mode else 0.57
             if self._reversal_active:
                 min_post = max(min_post, MIN_REVERSAL_CONVICTION)
             if prelim_dec.get("posterior", 0.5) < min_post:
@@ -1032,7 +1046,7 @@ class TradingLoop:
 
             batch_payload.append({
                 "ticker": ticker,
-                "md": md,
+                "md": prelim_md,
                 "bayesian_score": md.get("bayesian_score", 0.5),
             })
 
@@ -1264,10 +1278,16 @@ class TradingLoop:
                 logger.info(f"Short BLOCKED for {ticker}: already at max {max_shorts} short positions")
                 return False
 
-            # Min conviction for shorts (regime-specific)
+            # Min conviction for shorts (mechanical shorts already cleared TimeMachine + Swarm CRO)
             min_short_conv = self.risk.short_conf_threshold(regime)
-            if conviction < min_short_conv:
-                logger.info(f"Short BLOCKED for {ticker}: conviction {conviction:.2f} < min {min_short_conv:.2f} for {regime}")
+            eff_short_conv = conviction
+            if is_mech:
+                min_short_conv = min(min_short_conv, MECH_SHORT_CONV.get(regime, 0.72))
+                eff_short_conv = max(conviction, float(result.get("bayesian_score") or 0.0))
+            if eff_short_conv < min_short_conv:
+                logger.info(
+                    f"Short BLOCKED for {ticker}: conviction {eff_short_conv:.2f} < min {min_short_conv:.2f} for {regime}"
+                )
                 return False
 
             # Alpaca shortable/ETB check

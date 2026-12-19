@@ -23,6 +23,7 @@ SETUP_PRIORS_US = {
     "earnings_drift": 0.54,
     "short_breakdown": 0.56,
     "vwap_reclaim": 0.57,
+    "invent": 0.54,
     "neutral": 0.48,
 }
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -324,7 +325,12 @@ def run_timemachine(
                     hist_wins += 1
                     break
 
-    passed = bool((expected_r >= min_expected_r) and (edge_pp >= min_edge_pp))
+    if min_expected_r <= 0.05 and (target_hits + stop_hits) < 0.20 * n_replays:
+        # When most paths finish at EOD close before hitting fixed SL/TP, judge by positive win share & EV.
+        eod_win_share = float(np.mean(path_r > 0.0))
+        passed = bool((expected_r >= min_expected_r) and (eod_win_share > 0.50))
+    else:
+        passed = bool((expected_r >= min_expected_r) and (edge_pp >= min_edge_pp))
     verdict = "pass" if passed else "reject"
     reason = (
         f"{verdict.upper()} expR={expected_r:+.3f} (min {min_expected_r:+.2f}), "
@@ -375,6 +381,8 @@ async def evaluate_signal_timemachine(
     signal: Any,
     now_et: datetime | None = None,
     n_replays: int = 10000,
+    min_expected_r: float | None = None,
+    min_edge_pp: float | None = None,
 ) -> TimeMachineResult:
     """Fetch 60d 5-min bars (cached per ticker & ET day) and run TimeMachine gate."""
     t0 = time.perf_counter()
@@ -448,6 +456,16 @@ async def evaluate_signal_timemachine(
             )
         _DAY_BARS_CACHE[cache_key] = bars_60d
 
+    eff_min_r = (
+        float(min_expected_r)
+        if min_expected_r is not None
+        else float(os.environ.get("TM_MIN_EXPECTED_R", "0.02") or "0.02")
+    )
+    eff_min_edge = (
+        float(min_edge_pp)
+        if min_edge_pp is not None
+        else float(os.environ.get("TM_MIN_EDGE_PP", "0.0") or "0.0")
+    )
     return run_timemachine(
         bars_60d=bars_60d,
         direction=direction,
@@ -456,5 +474,7 @@ async def evaluate_signal_timemachine(
         target_price=target_price,
         entry_slot=entry_slot,
         n_replays=n_replays,
+        min_expected_r=eff_min_r,
+        min_edge_pp=eff_min_edge,
         ticker=ticker,
     )

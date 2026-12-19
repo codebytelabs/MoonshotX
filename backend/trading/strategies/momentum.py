@@ -38,7 +38,7 @@ class MomentumStrategy:
             return None
 
         rsi_series = _wilder_rsi_series(closes, 14)
-        if not rsi_series or not (45.0 <= rsi_series[-1] <= 70.0):
+        if not rsi_series or not (42.0 <= rsi_series[-1] <= 73.0):
             return None
 
         _, sess_bars, _ = _session_bars(bars)
@@ -46,10 +46,13 @@ class MomentumStrategy:
         if vwap is None or last_c <= vwap:
             return None
 
+        # Compare current 5m bar against recent prior 10 bars (50m rolling baseline)
+        # rather than all 77 prior bars, which include yesterday's opening/closing spikes.
         vols = [float(b.get("v") or 0) for b in bars[:-1] if float(b.get("v") or 0) > 0]
-        avg_v = sum(vols) / len(vols) if vols else 0.0
+        recent_vols = vols[-10:] if len(vols) >= 10 else vols
+        avg_v = sum(recent_vols) / len(recent_vols) if recent_vols else 0.0
         last_v = float(last.get("v") or 0)
-        if avg_v <= 0 or last_v < 1.3 * avg_v:
+        if avg_v <= 0 or last_v < 1.2 * avg_v:
             return None
 
         # 15m trend proxy: every 3rd bar ending at the latest bar
