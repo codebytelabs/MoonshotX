@@ -240,6 +240,63 @@ export default function Dashboard() {
             </span>
             <span style={{ color: 'rgba(255,255,255,0.12)' }}>│</span>
             <span>Paper Trading</span>
+            <span style={{ color: 'rgba(255,255,255,0.12)' }}>│</span>
+            <span
+              data-testid="pulse-profile-pill"
+              title={`Exit mode: ${status.exit_mode || 'fixed_2r'}`}
+              style={{
+                fontFamily: 'JetBrains Mono',
+                fontSize: 9,
+                fontWeight: 700,
+                letterSpacing: '0.1em',
+                padding: '2px 7px',
+                border: '1px solid rgba(0,229,255,0.35)',
+                background: 'rgba(0,229,255,0.08)',
+                color: 'var(--primary)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+              }}
+            >
+              <span>{(status.pulse_profile_config?.label || status.pulse_profile || 'apex_opendrive').replace(/_/g, ' ').toUpperCase()}</span>
+              <span style={{ color: 'rgba(255,255,255,0.35)' }}>·</span>
+              <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>
+                {status.exit_mode === 'ladder_1r2r' ? '1R/2R' : '2R FIXED'}
+              </span>
+            </span>
+            {(() => {
+              const gov = String(status.dd_governor_state || 'NORMAL').toUpperCase();
+              const ddPct = Number(status.intraday_dd_pct || 0);
+              const mult = Number(status.dd_size_mult ?? 1);
+              const isHalted = gov === 'HALT_ENTRIES' || gov === 'HALTED';
+              const isCaution = gov === 'CAUTION';
+              const label = isHalted
+                ? 'DD: HALTED'
+                : isCaution
+                  ? `DD: CAUTION ${mult}x`
+                  : 'DD: NORMAL';
+              const color = isHalted ? '#FF3B30' : isCaution ? '#FFCC00' : 'var(--success)';
+              const border = isHalted ? 'rgba(255,59,48,0.45)' : isCaution ? 'rgba(255,204,0,0.45)' : 'rgba(0,255,135,0.28)';
+              const bg = isHalted ? 'rgba(255,59,48,0.10)' : isCaution ? 'rgba(255,204,0,0.08)' : 'rgba(0,255,135,0.06)';
+              return (
+                <span
+                  data-testid="dd-governor-pill"
+                  style={{
+                    fontFamily: 'JetBrains Mono',
+                    fontSize: 9,
+                    fontWeight: 700,
+                    letterSpacing: '0.1em',
+                    padding: '2px 7px',
+                    border: `1px solid ${border}`,
+                    background: bg,
+                    color,
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  {label}{Math.abs(ddPct) >= 0.01 ? ` (${ddPct >= 0 ? '+' : ''}${ddPct.toFixed(2)}%)` : ''}
+                </span>
+              );
+            })()}
           </div>
         </div>
         <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>

@@ -1,5 +1,6 @@
 """MoonshotX — FastAPI Backend Server."""
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -32,6 +33,20 @@ ACCOUNT_LABEL = os.environ.get("ACCOUNT_LABEL", "default")
 BRAIN_MODE = os.environ.get("BRAIN_MODE", "standalone").lower()
 
 # ── WebSocket Manager ─────────────────────────────────────────────────────────
+def _is_expected_ws_disconnect(exc: BaseException) -> bool:
+    """Return True for normal client disconnects / closed-socket exceptions."""
+    if isinstance(exc, (WebSocketDisconnect, ConnectionError, EOFError, BrokenPipeError, asyncio.CancelledError)):
+        return True
+    name = type(exc).__name__
+    if "ConnectionClosed" in name or "ClientDisconnected" in name:
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        if any(tok in msg for tok in ("close", "closed", "disconnect", "websocket", "send")):
+            return True
+    return False
+
+
 class ConnectionManager:
     def __init__(self):
         self.connections: List[WebSocket] = []
@@ -44,18 +59,50 @@ class ConnectionManager:
         if ws in self.connections:
             self.connections.remove(ws)
 
+    async def send_personal(self, ws: WebSocket, data: dict):
+        try:
+            await ws.send_json(data)
+        except Exception as exc:
+            self.disconnect(ws)
+            if not _is_expected_ws_disconnect(exc):
+                logger.debug(f"WebSocket send_personal failed; client removed: {exc}")
+
     async def broadcast(self, data: dict):
         dead = []
-        for ws in self.connections:
+        for ws in list(self.connections):
             try:
                 await ws.send_json(data)
-            except Exception:
+            except Exception as exc:
                 dead.append(ws)
+                if not _is_expected_ws_disconnect(exc):
+                    logger.debug(f"WebSocket broadcast failed; dropping client: {exc}")
         for ws in dead:
             self.disconnect(ws)
 
 
 manager = ConnectionManager()
+
+
+def _on_broadcast_task_done(task: asyncio.Task) -> None:
+    """Consume task exceptions so dead WebSocket broadcasts never spam asyncio logs."""
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except Exception:
+        return
+    if exc is not None and not _is_expected_ws_disconnect(exc):
+        logger.debug(f"Background broadcast error suppressed: {exc}")
+
+
+def _schedule_broadcast(data: dict):
+    """Fire-and-forget broadcast helper with clean exception handling."""
+    try:
+        task = asyncio.create_task(manager.broadcast(data))
+        task.add_done_callback(_on_broadcast_task_done)
+        return task
+    except RuntimeError:
+        return None
 
 
 # ── Global Trading State ──────────────────────────────────────────────────────
@@ -127,7 +174,7 @@ def get_components():
         from agents.pipeline import _LLM_API_KEY as _active_llm_key
         _pipeline = AgentPipeline(
             llm_api_key=_active_llm_key,
-            broadcast_fn=lambda data: asyncio.create_task(manager.broadcast(data)),
+            broadcast_fn=_schedule_broadcast,
         )
         try:
             from trading.hybrid_regime import HybridRegimeManager
@@ -174,7 +221,7 @@ def get_components():
             risk_manager=_risk_mgr,
             swarm_engine=_swarm_engine,
             bayesian_engine=_bayesian_mgr,
-            broadcast_fn=lambda data: asyncio.create_task(manager.broadcast(data)),
+            broadcast_fn=_schedule_broadcast,
             signal_bus=_signal_bus,
         )
     return _execution_broker, _pipeline, _regime_mgr, _scanner, _risk_mgr, _trading_loop
@@ -214,6 +261,14 @@ class SystemStatus(BaseModel):
     raw_regime: str = "neutral"
     confirmation_steps: int = 3
     pdt_guard: bool = False
+    pulse_profile: str = "apex_opendrive"
+    pulse_profile_config: Dict[str, Any] = Field(default_factory=dict)
+    exit_mode: str = "fixed_2r"
+    dd_governor_state: str = "NORMAL"
+    dd_size_mult: float = 1.0
+    intraday_dd_pct: float = 0.0
+    open_drive_only: bool = False
+    rvol_rs_gate: bool = False
 
 class AnalyzeRequest(BaseModel):
     regime: Optional[str] = "neutral"
@@ -234,10 +289,11 @@ async def root():
 
 @api_router.get("/system/status", response_model=SystemStatus)
 async def get_system_status():
+    from trading import position_manager as pm_mod
     from trading import risk as risk_mod
     from trading import timezone_calendar
 
-    _, pipeline, regime_mgr, _, risk_mgr, _ = get_components()
+    _, pipeline, regime_mgr, _, risk_mgr, trading_loop = get_components()
     macro_freeze, macro_freeze_reason = timezone_calendar.is_macro_freeze()
     raw_regime = getattr(state, "raw_regime", None) or state.regime
     confirmation_steps = getattr(
@@ -245,6 +301,14 @@ async def get_system_status():
         "confirmation_steps",
         getattr(regime_mgr, "_confirmation_steps", 3),
     )
+    profile_cfg = risk_mod.get_pulse_profile()
+    pulse_profile = str(profile_cfg.get("name", "apex_opendrive"))
+    exit_mode = pm_mod.get_exit_mode()
+    dd_governor_state = str(getattr(trading_loop, "dd_governor_state", "NORMAL") or "NORMAL")
+    dd_size_mult = float(getattr(trading_loop, "dd_size_mult", 1.0))
+    intraday_dd_pct = float(getattr(trading_loop, "intraday_dd_pct", 0.0))
+    open_drive_only = os.getenv("PULSE_OPEN_DRIVE_ONLY", "false").lower() == "true"
+    rvol_rs_gate = os.getenv("PULSE_RVOL_RS_GATE", "false").lower() == "true"
     return SystemStatus(
         is_running=state.is_running,
         is_halted=state.is_halted,
@@ -261,6 +325,14 @@ async def get_system_status():
         raw_regime=raw_regime,
         confirmation_steps=int(confirmation_steps),
         pdt_guard=bool(risk_mod.PDT_GUARD),
+        pulse_profile=pulse_profile,
+        pulse_profile_config=profile_cfg,
+        exit_mode=exit_mode,
+        dd_governor_state=dd_governor_state,
+        dd_size_mult=dd_size_mult,
+        intraday_dd_pct=intraday_dd_pct,
+        open_drive_only=open_drive_only,
+        rvol_rs_gate=rvol_rs_gate,
     )
 
 
@@ -746,9 +818,24 @@ async def get_config():
     }
 
 
+@api_router.get("/research/audit")
+async def get_research_audit():
+    """Return the persisted Pulse v2.3 2-year OOS & Monte Carlo quant audit report."""
+    report_path = Path(__file__).resolve().parent / "data" / "pulse_v23_audit_report.json"
+    if not report_path.exists():
+        return {"available": False, "error": f"Audit report not found at {report_path.name}"}
+    try:
+        return json.loads(report_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning(f"Failed to read Pulse v2.3 audit report: {exc}")
+        return {"available": False, "error": str(exc)}
+
+
 @api_router.get("/morning-brief")
 async def get_morning_brief():
     """Return the latest morning intelligence brief."""
+    from trading.morning_brief import normalize_brief_doc
+
     doc = None
     if BRAIN_MODE == "consumer":
         get_components()
@@ -758,7 +845,8 @@ async def get_morning_brief():
         doc = await db.morning_briefs.find_one({}, {"_id": 0}, sort=[("created_at", -1)])
     if not doc:
         return {"available": False}
-    return {
+    doc = normalize_brief_doc(doc) or doc
+    resp = {
         "available": True,
         "created_at": doc.get("created_at"),
         "trading_stance": doc.get("trading_stance", "normal"),
@@ -773,6 +861,9 @@ async def get_morning_brief():
         "avoid_picks": doc.get("avoid_picks", []),
         "raw_intel_summary": doc.get("raw_intel_summary", {}),
     }
+    if "stance_detail" in doc:
+        resp["stance_detail"] = doc["stance_detail"]
+    return resp
 
 
 @api_router.get("/agent-logs")
@@ -1416,11 +1507,16 @@ async def websocket_endpoint(websocket: WebSocket):
     try:
         await websocket.send_json({"type": "connected", "message": "MoonshotX WebSocket connected"})
         while True:
-            await asyncio.sleep(30)
-            await websocket.send_json({"type": "ping"})
+            try:
+                await asyncio.wait_for(websocket.receive_text(), timeout=30.0)
+            except asyncio.TimeoutError:
+                await websocket.send_json({"type": "ping"})
     except WebSocketDisconnect:
-        manager.disconnect(websocket)
-    except Exception:
+        pass
+    except Exception as exc:
+        if not _is_expected_ws_disconnect(exc):
+            logger.debug(f"WebSocket closed with error: {exc}")
+    finally:
         manager.disconnect(websocket)
 
 

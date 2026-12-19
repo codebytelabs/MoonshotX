@@ -76,7 +76,15 @@ export default function MorningBriefModal({ onClose }) {
                 </div>
                 <div style={{ background: 'rgba(0,255,135,0.05)', border: '1px solid var(--border)', padding: 16 }}>
                   <div style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', marginBottom: 8, letterSpacing: '0.1em' }}>TRADING STANCE</div>
-                  <div style={{ fontFamily: 'JetBrains Mono', fontSize: 18, color: 'var(--success)', fontWeight: 600 }}>{brief.trading_stance?.toUpperCase() || 'NORMAL'}</div>
+                  <div style={{ fontFamily: 'JetBrains Mono', fontSize: 18, color: 'var(--success)', fontWeight: 600 }}>
+                    {(() => {
+                      const raw = brief.trading_stance;
+                      const stanceStr = raw && typeof raw === 'object'
+                        ? (raw.stance || raw.bias || 'neutral')
+                        : String(raw || 'normal');
+                      return String(stanceStr).replace(/_/g, ' ').toUpperCase();
+                    })()}
+                  </div>
                 </div>
                 <div style={{ background: 'rgba(255,204,0,0.05)', border: '1px solid var(--border)', padding: 16 }}>
                   <div style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', marginBottom: 8, letterSpacing: '0.1em' }}>SESSION SENTIMENT</div>

@@ -46,6 +46,39 @@ def picks_to_set(picks: list | None) -> set[str]:
     return set(normalize_pick_tickers(picks))
 
 
+def normalize_trading_stance(raw) -> tuple[str, dict | None]:
+    """Normalize trading_stance from dict/str/other into (stance_str, detail_dict_or_none)."""
+    if isinstance(raw, dict):
+        candidate = None
+        for key in ("stance", "bias", "mode", "value"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                candidate = val
+                break
+        stance = (
+            str(candidate).strip().lower().replace(" ", "_").replace("-", "_")
+            if candidate is not None
+            else "neutral"
+        ) or "neutral"
+        return stance, raw
+    if isinstance(raw, str):
+        stance = raw.strip().lower().replace(" ", "_").replace("-", "_") or "neutral"
+        return stance, None
+    return "neutral", None
+
+
+def normalize_brief_doc(doc: dict | None) -> dict | None:
+    """Normalize a morning brief document in a shallow copy, healing dict trading_stance."""
+    if doc is None or not isinstance(doc, dict):
+        return doc
+    out = dict(doc)
+    stance, detail = normalize_trading_stance(out.get("trading_stance"))
+    out["trading_stance"] = stance
+    if detail is not None:
+        out["stance_detail"] = detail
+    return out
+
+
 # ── Symbols to track overnight ────────────────────────────────────────────────
 US_FUTURES = {
     "ES=F":  "S&P 500 futures",
@@ -452,6 +485,7 @@ async def run_morning_brief(
 
     brief["raw_intel"]  = intel
     brief["created_at"] = datetime.now(timezone.utc).isoformat()
+    brief = normalize_brief_doc(brief) or brief
 
     # Log the summary
     stance  = brief.get("trading_stance", "?")

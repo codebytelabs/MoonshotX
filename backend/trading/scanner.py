@@ -6,6 +6,7 @@ import re
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -13,6 +14,7 @@ import requests
 import yfinance as yf
 
 logger = logging.getLogger("moonshotx.scanner")
+_ET = ZoneInfo("America/New_York")
 
 # ── Seed universe: always-included liquid mega-caps (never removed) ───────────
 SEED_UNIVERSE = [
@@ -267,6 +269,146 @@ def _safe_float(v, default: float = 0.0) -> float:
         return default
 
 
+def _parse_bar_ts_et(raw_ts) -> Optional[datetime]:
+    """Parse ISO string or unix timestamp into America/New_York datetime."""
+    if raw_ts is None:
+        return None
+    if isinstance(raw_ts, datetime):
+        dt = raw_ts if raw_ts.tzinfo is not None else raw_ts.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_ET)
+    if isinstance(raw_ts, (int, float)):
+        val = float(raw_ts)
+        if val > 1e14:
+            val /= 1e9
+        elif val > 1e11:
+            val /= 1e3
+        return datetime.fromtimestamp(val, tz=timezone.utc).astimezone(_ET)
+    try:
+        dt = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_ET)
+
+
+def compute_daily_atr(hist: pd.DataFrame, price: float = 0.0) -> tuple[float, float]:
+    """Return (14d_daily_atr_dollars, daily_atr_pct) from daily OHLC DataFrame."""
+    if hist is None or not isinstance(hist, pd.DataFrame) or hist.empty:
+        return 0.0, 0.0
+    if not all(col in hist.columns for col in ("High", "Low", "Close")) or len(hist) < 14:
+        return 0.0, 0.0
+
+    high = hist["High"].astype(float)
+    low = hist["Low"].astype(float)
+    close = hist["Close"].astype(float)
+    tr = pd.concat(
+        [high - low, (high - close.shift()).abs(), (low - close.shift()).abs()],
+        axis=1,
+    ).max(axis=1)
+    daily_atr = max(0.0, _safe_float(tr.rolling(14).mean().iloc[-1], 0.0))
+    ref_price = price if price > 0 else _safe_float(close.iloc[-1], 0.0)
+    daily_atr_pct = (daily_atr / ref_price) if (daily_atr > 0 and ref_price > 0) else 0.0
+    return round(daily_atr, 4), round(daily_atr_pct, 6)
+
+
+def compute_bar0_rvol(bars_5m, avg_daily_vol: float = 0.0) -> float:
+    """Compute opening 5m bar (09:30-09:35 ET) volume vs 10d average opening 5m volume."""
+    if bars_5m is None:
+        return 1.0
+
+    records: list[tuple[datetime, float]] = []
+    if isinstance(bars_5m, pd.DataFrame):
+        if bars_5m.empty or "Volume" not in bars_5m.columns:
+            return 1.0
+        for idx, row in bars_5m.iterrows():
+            dt_et = _parse_bar_ts_et(idx)
+            vol = _safe_float(row.get("Volume"), 0.0)
+            if dt_et is not None and vol > 0:
+                records.append((dt_et, vol))
+    elif isinstance(bars_5m, list):
+        for b in bars_5m:
+            if not isinstance(b, dict):
+                continue
+            dt_et = _parse_bar_ts_et(b.get("t") or b.get("timestamp"))
+            vol = _safe_float(b.get("v") if b.get("v") is not None else b.get("volume"), 0.0)
+            if dt_et is not None and vol > 0:
+                records.append((dt_et, vol))
+    else:
+        return 1.0
+
+    if not records:
+        return 1.0
+
+    bar0_by_day: Dict = {}
+    for dt_et, vol in sorted(records, key=lambda x: x[0]):
+        mins = dt_et.hour * 60 + dt_et.minute
+        if mins < 9 * 60 + 30 or mins >= 16 * 60:
+            continue
+        day = dt_et.date()
+        # First regular-session bar of each day (09:30 ET or earliest >= 09:30 ET)
+        if day not in bar0_by_day:
+            bar0_by_day[day] = vol
+
+    if not bar0_by_day:
+        return 1.0
+
+    days = sorted(bar0_by_day.keys())
+    today_vol = bar0_by_day[days[-1]]
+    if today_vol <= 0:
+        return 1.0
+
+    prior_vols = [bar0_by_day[d] for d in days[:-1][-10:] if bar0_by_day[d] > 0]
+    if prior_vols:
+        baseline = sum(prior_vols) / len(prior_vols)
+        return round(today_vol / baseline, 3) if baseline > 0 else 1.0
+
+    if avg_daily_vol > 0:
+        baseline = avg_daily_vol / 78.0
+        return round(today_vol / baseline, 3) if baseline > 0 else 1.0
+
+    return 1.0
+
+
+def passes_rvol_rs_gate(md: dict, direction: str) -> tuple[bool, str]:
+    """Empirically validated E1 Stocks-in-Play gate (bar0_rvol/gap + RS vs SPY).
+
+    - Requires bar0_rvol >= 1.25 OR abs(gap_pct) >= 1.5 (falls back to rvol >= 1.25
+      if bar0_rvol is missing; passes neutrally if none of bar0_rvol/rvol/gap_pct exist).
+    - When rs_vs_spy (or rs_vs_spy_1d) is present, requires >= 0.2 for long/buy and
+      <= -0.2 for short/sell.
+    """
+    md = md or {}
+
+    has_bar0_rvol = md.get("bar0_rvol") is not None
+    has_rvol = md.get("rvol") is not None
+    has_gap = md.get("gap_pct") is not None
+
+    if has_bar0_rvol or has_rvol or has_gap:
+        if has_bar0_rvol:
+            rvol_val = _safe_float(md.get("bar0_rvol"), 0.0)
+        elif has_rvol:
+            rvol_val = _safe_float(md.get("rvol"), 0.0)
+        else:
+            rvol_val = 0.0
+        gap_val = abs(_safe_float(md.get("gap_pct"), 0.0)) if has_gap else 0.0
+        if not (rvol_val >= 1.25 or gap_val >= 1.5):
+            return False, f"low_rvol_and_gap(rvol={rvol_val:.2f},gap={gap_val:.2f})"
+
+    rs_raw = md.get("rs_vs_spy")
+    if rs_raw is None:
+        rs_raw = md.get("rs_vs_spy_1d")
+    if rs_raw is not None:
+        rs_val = _safe_float(rs_raw, 0.0)
+        d = (direction or "").strip().lower()
+        if d in ("long", "buy") and rs_val < 0.2:
+            return False, f"rs_vs_spy_too_low({rs_val:.2f}<0.20)"
+        if d in ("short", "sell") and rs_val > -0.2:
+            return False, f"rs_vs_spy_too_high({rs_val:.2f}>-0.20)"
+
+    return True, "ok"
+
+
 def _get_spy_benchmark_returns() -> tuple[float, float]:
     """Return cached (spy_1d_ret, spy_5d_ret) as decimal returns, fetching SPY once per 10m."""
     now = datetime.now(timezone.utc)
@@ -307,7 +449,7 @@ def _get_spy_benchmark_returns() -> tuple[float, float]:
         return spy_1d, spy_5d
 
 
-def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
+def _fetch_stock_data(ticker: str, regime: str = "neutral", bars_5m=None) -> dict:
     try:
         t = yf.Ticker(ticker)
         hist = t.history(period="1mo", interval="1d")
@@ -344,6 +486,8 @@ def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
         tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
         atr = float(tr.rolling(14).mean().iloc[-1]) if len(tr) >= 14 else float(tr.mean())
         atr_pct = atr / price if price > 0 else 0.0
+        daily_atr, daily_atr_pct = compute_daily_atr(hist, price=price)
+        bar0_rvol = compute_bar0_rvol(bars_5m, avg_daily_vol=avg_vol)
 
         gap_pct = float((open_today - prev_close) / prev_close) if (len(close) >= 2 and prev_close > 0) else 0.0
         stock_1d_ret = float((price - prev_close) / prev_close) if (len(close) >= 2 and prev_close > 0) else 0.0
@@ -471,6 +615,10 @@ def _fetch_stock_data(ticker: str, regime: str = "neutral") -> dict:
             "ema_bullish": ema_bullish,
             "atr": round(atr, 2),
             "atr_pct": round(atr_pct * 100, 2),
+            "daily_atr": daily_atr,
+            "daily_atr_pct": daily_atr_pct,
+            "bar0_rvol": bar0_rvol,
+            "avg_daily_vol": round(_safe_float(avg_vol, 0.0), 2),
             "atr_ok": atr_ok,
             "bayesian_score": bayesian_score,
             "composite_score": composite,
@@ -619,6 +767,43 @@ class UniverseScanner:
             logger.warning(f"Watchlist quick-scan failed: {e}")
             return []
 
+    async def _enrich_bar0_rvol(self, payloads: List[dict]) -> None:
+        """Enrich scanned payloads with opening 5m bar RVOL from data_broker when available."""
+        if not self.data_broker or not payloads:
+            return
+        syms = [p["ticker"] for p in payloads if isinstance(p, dict) and p.get("ticker")]
+        if not syms:
+            return
+
+        now_utc = datetime.now(timezone.utc)
+        start_iso = (now_utc - timedelta(days=18)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        end_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        bars_by_sym: Dict[str, list[dict]] = {}
+        if hasattr(self.data_broker, "get_market_bars_range"):
+            for i in range(0, len(syms), 25):
+                chunk = syms[i:i + 25]
+                try:
+                    raw = await self.data_broker.get_market_bars_range(chunk, "5Min", start_iso, end_iso)
+                    if isinstance(raw, dict):
+                        bars_by_sym.update(raw)
+                except Exception as e:
+                    logger.debug(f"bar0_rvol batch fetch failed: {e}")
+
+        if len(syms) == 1 and not bars_by_sym.get(syms[0]) and hasattr(self.data_broker, "get_bars"):
+            try:
+                single_bars = await self.data_broker.get_bars(syms[0], "5Min", 78)
+                if isinstance(single_bars, list):
+                    bars_by_sym[syms[0]] = single_bars
+            except Exception as e:
+                logger.debug(f"bar0_rvol single fetch failed for {syms[0]}: {e}")
+
+        for p in payloads:
+            sym = p.get("ticker")
+            bars = bars_by_sym.get(sym) if sym else None
+            if bars:
+                p["bar0_rvol"] = compute_bar0_rvol(bars, avg_daily_vol=_safe_float(p.get("avg_daily_vol"), 0.0))
+
     async def get_ranked(self, n: int = 50, regime: str = "neutral") -> List[dict]:
         """Discover universe, fetch data, rank by composite score."""
         now = datetime.now(timezone.utc)
@@ -636,6 +821,7 @@ class UniverseScanner:
             return_exceptions=True,
         )
         valid = [r for r in results if isinstance(r, dict) and r.get("error") is None]
+        await self._enrich_bar0_rvol(valid)
         ranked = sorted(valid, key=lambda x: x["composite_score"], reverse=True)
         _SCORE_CACHE[cache_key] = {"data": ranked, "updated_at": now}
         return ranked[:n]
@@ -647,7 +833,10 @@ class UniverseScanner:
         return viable[:n]
 
     async def get_ticker_data(self, ticker: str) -> dict:
-        return await asyncio.to_thread(_fetch_stock_data, ticker)
+        md = await asyncio.to_thread(_fetch_stock_data, ticker)
+        if isinstance(md, dict) and md.get("error") is None:
+            await self._enrich_bar0_rvol([md])
+        return md
 
     def get_discovery_stats(self) -> dict:
         return self._discovery_stats

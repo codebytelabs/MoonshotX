@@ -1,6 +1,7 @@
 """Position manager — trailing stops, partial profits, stop tightening, stale exits."""
 import inspect
 import logging
+import os
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional
 
@@ -77,13 +78,21 @@ OVERNIGHT_SOFT_EXIT_PCT = -0.004     # -0.4% → cut unless open momentum confir
 OPEN_REVIEW_WINDOW_MIN = 35          # only run selective review in first N min after open
 
 
+def get_exit_mode() -> str:
+    """Resolve active exit mode ('fixed_2r' or 'ladder_1r2r', default 'ladder_1r2r')."""
+    mode = os.getenv("PULSE_EXIT_MODE", "ladder_1r2r").strip().lower()
+    return mode if mode in ("fixed_2r", "ladder_1r2r") else "ladder_1r2r"
+
+
 class PositionManager:
     """Manages open positions: trailing stops, partial exits, stale detection."""
 
-    def __init__(self, broker, db, broadcast_fn):
+    def __init__(self, broker, db, broadcast_fn, exit_mode: str | None = None):
         self.broker = broker
         self.db = db
         self.broadcast = broadcast_fn
+        raw_mode = (exit_mode or get_exit_mode()).strip().lower()
+        self.exit_mode = raw_mode if raw_mode in ("fixed_2r", "ladder_1r2r") else "ladder_1r2r"
         # In-memory tracking: {symbol: {high_watermark, entry_price, entry_time, partials_taken, entry_regime, trailing_active, stop_order_id}}
         self._tracking: Dict[str, dict] = {}
         # Cooldown expiry per symbol — persisted to DB so restarts don't wipe them
@@ -498,7 +507,11 @@ class PositionManager:
                     actions_taken.append({"symbol": symbol, "action": "regime_exit", "detail": action})
                     continue
 
-            if initial_risk > 0:
+            if self.exit_mode == "fixed_2r":
+                logger.debug(
+                    f"[PM] {symbol}: fixed_2r mode — skipping partial ladder / stop ratchets (current_r={raw_r:.2f})"
+                )
+            elif initial_risk > 0:
                 r_actions = await self._manage_r_exits(
                     symbol, current_price, entry_price, qty, track, raw_r, initial_risk, is_short,
                 )
@@ -552,6 +565,11 @@ class PositionManager:
         is_short: bool,
     ) -> List[dict]:
         """R-multiple partial ladder + breakeven (+0.15R) + ATR trailing stop."""
+        if self.exit_mode == "fixed_2r":
+            logger.debug(
+                f"[PM] {symbol}: fixed_2r mode — skipping 1R/2R partial ladder & stop ratchets (current_r={current_r:.2f})"
+            )
+            return []
         actions: List[dict] = []
         r_taken = track.setdefault("r_partials_taken", [])
         remaining_qty = qty
