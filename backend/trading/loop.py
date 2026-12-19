@@ -29,7 +29,13 @@ try:
 except ImportError:
     reconcile_closed_fills_from_broker = None
 from trading.momentum import confirm_intraday_momentum, confirm_short_momentum
-from trading.morning_brief import run_morning_brief, normalize_pick_tickers, picks_to_set
+from trading.morning_brief import (
+    run_morning_brief,
+    normalize_pick_tickers,
+    picks_to_set,
+    normalize_trading_stance,
+    normalize_brief_doc,
+)
 from trading.market_compare import log_daily_comparison
 from trading.reversal import update_reversal_state, REVERSAL_MAX_DAILY_ENTRIES, MIN_REVERSAL_CONVICTION
 from trading.risk import marketable_limit_price
@@ -60,7 +66,107 @@ MECH_SHORT_CONV = {             # align mechanical short gates with ShortBreakdo
 }
 
 
+def is_open_drive_window(now_et: datetime) -> bool:
+    """Return True iff ET time is within the Opening-Drive window [09:35, 10:00]."""
+    dt = timezone_calendar.to_et(now_et) if now_et.tzinfo is not None else now_et
+    return (9, 35) <= (dt.hour, dt.minute) <= (10, 0)
+
+
+def _passes_v23_rvol_rs_gate(md: dict, direction: str = "LONG") -> tuple[bool, str]:
+    """Stocks-in-Play gate: RVOL/gap activity + relative strength vs SPY."""
+    try:
+        from trading import scanner as _scanner_mod
+        gate_fn = getattr(_scanner_mod, "passes_rvol_rs_gate", None)
+    except ImportError:
+        gate_fn = None
+    md = md or {}
+    if callable(gate_fn):
+        try:
+            md_norm = dict(md)
+            if md_norm.get("rvol") is None and md_norm.get("volume_ratio") is not None:
+                md_norm["rvol"] = md_norm["volume_ratio"]
+            res = gate_fn(md_norm, direction)
+            if isinstance(res, tuple) and len(res) >= 2:
+                return bool(res[0]), str(res[1])
+            if isinstance(res, bool):
+                return res, "scanner_gate_ok" if res else "scanner_rvol_rs_reject"
+        except Exception:
+            pass
+    bar0_rvol = float(md.get("bar0_rvol") or 0.0)
+    rvol = float(md.get("rvol") if md.get("rvol") is not None else (md.get("volume_ratio") or 0.0))
+    gap_pct = float(md.get("gap_pct") or 0.0)
+    rs_raw = md.get("rs_vs_spy")
+    if rs_raw is None:
+        rs_raw = md.get("rs_vs_spy_1d")
+    rs_vs_spy = float(rs_raw or 0.0)
+
+    if not (bar0_rvol >= 1.25 or rvol >= 1.25 or abs(gap_pct) >= 1.5):
+        return False, f"rvol_low(bar0={bar0_rvol:.2f},rvol={rvol:.2f},gap={gap_pct:+.2f}%)"
+
+    is_short = str(direction or "LONG").strip().upper() == "SHORT"
+    if is_short:
+        if rs_vs_spy > -0.2:
+            return False, f"rs_vs_spy_too_strong({rs_vs_spy:+.2f}>-0.20)"
+    elif rs_vs_spy < 0.2:
+        return False, f"rs_vs_spy_too_weak({rs_vs_spy:+.2f}<+0.20)"
+
+    return True, f"ok(bar0={bar0_rvol:.2f},rvol={rvol:.2f},gap={gap_pct:+.2f}%,rs={rs_vs_spy:+.2f})"
+
+
+def _eval_intraday_dd_governor(equity: float, sod_equity: float) -> dict:
+    """Evaluate 2-step intraday DD governor via risk.py with inline fallback."""
+    try:
+        from trading import risk as _risk_mod
+        gov_fn = getattr(_risk_mod, "evaluate_intraday_dd_governor", None)
+    except ImportError:
+        gov_fn = None
+
+    if callable(gov_fn):
+        try:
+            res = gov_fn(equity, sod_equity)
+            if isinstance(res, dict):
+                return {
+                    "state": str(res.get("state") or "NORMAL"),
+                    "size_mult": float(res.get("size_mult") if res.get("size_mult") is not None else 1.0),
+                    "intraday_dd_pct": float(
+                        res.get("intraday_dd_pct")
+                        if res.get("intraday_dd_pct") is not None
+                        else res.get("dd_pct", 0.0)
+                    ),
+                }
+            if isinstance(res, (tuple, list)) and len(res) >= 3:
+                return {
+                    "state": str(res[0]),
+                    "size_mult": float(res[1]),
+                    "intraday_dd_pct": float(res[2]),
+                }
+        except Exception:
+            pass
+
+    if sod_equity <= 0 or equity <= 0:
+        return {"state": "NORMAL", "size_mult": 1.0, "intraday_dd_pct": 0.0}
+    dd_pct = round(((equity - sod_equity) / sod_equity) * 100.0, 4)
+    if dd_pct <= -2.25:
+        return {"state": "HALT_ENTRIES", "size_mult": 0.0, "intraday_dd_pct": dd_pct}
+    if dd_pct <= -1.25:
+        return {"state": "CAUTION", "size_mult": 0.5, "intraday_dd_pct": dd_pct}
+    return {"state": "NORMAL", "size_mult": 1.0, "intraday_dd_pct": dd_pct}
+
+
+def _call_with_accepted_kwargs(fn, **kwargs):
+    """Invoke fn passing only kwargs accepted by its signature (handles legacy mocks)."""
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return fn(**kwargs)
+        return fn(**{k: v for k, v in kwargs.items() if k in params})
+    except (TypeError, ValueError):
+        return fn(**kwargs)
+
+
 class TradingLoop:
+    _passes_v23_rvol_rs_gate = staticmethod(_passes_v23_rvol_rs_gate)
     def __init__(
         self,
         db,
@@ -116,6 +222,11 @@ class TradingLoop:
         self._last_intel_refresh = None
         self._intel_refresh_task = None
         self._last_fill_reconcile = None
+        self.pulse_profile_name: str = os.getenv("PULSE_PROFILE", "apex_opendrive")
+        self.exit_mode: str = os.getenv("PULSE_EXIT_MODE", "ladder_1r2r")
+        self.dd_governor_state: str = "NORMAL"
+        self.dd_size_mult: float = 1.0
+        self.intraday_dd_pct: float = 0.0
 
     async def run(self, state):
         """Main loop — runs every 60s while state.is_running is True."""
@@ -679,23 +790,42 @@ class TradingLoop:
             logger.info(f"Market closed — regime={regime}, skipping trade entry")
             return
 
-        # ── 5a-ii. Capture start-of-day equity (first open cycle each day) ─
-        today = datetime.now(timezone.utc).date()
-        if self._sod_date != today:
-            self._sod_date = today
-            self._sod_equity = float(account.get("last_equity", portfolio_value))
-            self._reset_daily_entry_tracking(today)
-            logger.info(f"[SOD] Start-of-day equity captured: ${self._sod_equity:,.2f}")
+        # ── 5a-ii. Capture start-of-day equity (first open cycle each ET day) ─
+        et_now = timezone_calendar.now_et()
+        et_today = et_now.date()
+        if self._sod_date != et_today:
+            self._sod_date = et_today
+            self._sod_equity = 0.0
+            self._reset_daily_entry_tracking(et_today)
+        if self._sod_equity <= 0:
+            last_eq_fallback = float(account.get("last_equity") or 0.0)
+            sod_candidate = equity if equity > 0 else (portfolio_value if portfolio_value > 0 else last_eq_fallback)
+            if sod_candidate > 0:
+                self._sod_equity = sod_candidate
+                logger.info(f"[SOD] Start-of-day equity captured: ${self._sod_equity:,.2f}")
+
+        # ── 5a-ii-gov. Evaluate 2-step Intraday Drawdown Governor ─────────
+        gov_res = _eval_intraday_dd_governor(equity, self._sod_equity)
+        prev_gov_state = self.dd_governor_state
+        self.dd_governor_state = gov_res["state"]
+        self.dd_size_mult = float(gov_res["size_mult"])
+        self.intraday_dd_pct = float(gov_res["intraday_dd_pct"])
+        if self.dd_governor_state != prev_gov_state:
+            logger.warning(
+                f"[DD GOV] State {prev_gov_state} -> {self.dd_governor_state} "
+                f"(dd={self.intraday_dd_pct:+.2f}%, size_mult={self.dd_size_mult:.2f}x, "
+                f"eq=${equity:,.2f}, sod=${self._sod_equity:,.2f})"
+            )
 
         # ── 5a-ii-b. Selective overnight carry review (first 35 min after open) ─
-        if self._overnight_review_date != today:
+        if self._overnight_review_date != et_today:
             reviewed, review_actions = await self.position_mgr.review_overnight_carries(
                 self.data_broker, regime,
             )
             if review_actions:
                 await self._sync_positions()
             if reviewed:
-                self._overnight_review_date = today
+                self._overnight_review_date = et_today
 
         # ── 5a-iii. Reversal-day detection (SPY bounce / regime upgrade) ─
         active_until = None
@@ -712,7 +842,6 @@ class TradingLoop:
         self._prior_regime = regime
 
         # ── 5b. EOD force-close check ────────────────────────────────────
-        et_now = timezone_calendar.now_et()
         next_close_str = clock.get("next_close", "")
         mins_to_close = None
         force_close_hit = False
@@ -773,6 +902,11 @@ class TradingLoop:
             return
 
         # ── 6. Risk check ──────────────────────────────────────────
+        if self.dd_governor_state == "HALT_ENTRIES":
+            logger.warning(
+                f"[DD GOV] HALT_ENTRIES active (dd={self.intraday_dd_pct:+.2f}%) — blocking new entries"
+            )
+            return
         can_long, reason = self.risk.can_trade(regime)
         can_short, _ = self.risk.can_short(regime)
         daily_cap_ok = (
@@ -915,6 +1049,17 @@ class TradingLoop:
             # Mechanical pods first — owns entry (LONG or SHORT); TimeMachine + Swarm v2 + Bayesian gate
             mech = await find_mechanical_signal(ticker, self.data_broker, md, regime)
             if mech is not None:
+                mech_setup = str(getattr(mech, "setup_type", "") or "").lower()
+                if (
+                    os.getenv("PULSE_OPEN_DRIVE_ONLY", "false").lower() == "true"
+                    and mech_setup in ("breakout", "short_breakdown")
+                    and not is_open_drive_window(et_now)
+                ):
+                    logger.info(
+                        f"[OPEN-DRIVE] Skipping {ticker} {mech_setup}: outside 09:35-10:00 ET window "
+                        f"({et_now.strftime('%H:%M')} ET)"
+                    )
+                    continue
                 mech_dir = (getattr(mech, "direction", "long") or "long").lower()
                 is_short_mech = mech_dir == "short"
                 if is_short_mech and not can_short:
@@ -926,6 +1071,13 @@ class TradingLoop:
 
                 side = "sell" if is_short_mech else "buy"
                 direction = "SHORT" if is_short_mech else "LONG"
+                if os.getenv("PULSE_RVOL_RS_GATE", "false").lower() == "true":
+                    sip_ok, sip_reason = self._passes_v23_rvol_rs_gate(md, direction)
+                    if not sip_ok:
+                        logger.info(
+                            f"[RVOL-RS GATE] BLOCK {ticker} ({direction} {mech.setup_type}): {sip_reason}"
+                        )
+                        continue
                 allow_buzz, buzz_delta, buzz_reason = self._check_smart_buzz_gate(ticker, md, direction)
                 if not allow_buzz:
                     logger.info(
@@ -1015,6 +1167,12 @@ class TradingLoop:
 
             if not can_long or is_brief_avoid:
                 continue
+
+            if os.getenv("PULSE_RVOL_RS_GATE", "false").lower() == "true":
+                sip_ok, sip_reason = self._passes_v23_rvol_rs_gate(md, "LONG")
+                if not sip_ok:
+                    logger.info(f"[RVOL-RS GATE] BLOCK {ticker} (LONG invent): {sip_reason}")
+                    continue
 
             allow_buzz, buzz_delta, buzz_reason = self._check_smart_buzz_gate(ticker, md, "LONG")
             if not allow_buzz:
@@ -1234,8 +1392,26 @@ class TradingLoop:
 
         conviction = result.get("verdict", {}).get("conviction_score", 0.7)
 
-        today = datetime.now(timezone.utc).date()
+        today = timezone_calendar.now_et().date()
         self._reset_daily_entry_tracking(today)
+
+        dd_state = getattr(self, "dd_governor_state", "NORMAL")
+        dd_mult = float(getattr(self, "dd_size_mult", 1.0))
+        dd_pct = float(getattr(self, "intraday_dd_pct", 0.0))
+        if dd_state == "HALT_ENTRIES" or dd_mult <= 0:
+            logger.warning(
+                f"Entry BLOCKED for {ticker}: DD governor {dd_state} (dd={dd_pct:+.2f}%)"
+            )
+            return False
+
+        setup_type_str = str(result.get("setup_type") or md.get("setup_type") or "").lower()
+        if (
+            os.getenv("PULSE_OPEN_DRIVE_ONLY", "false").lower() == "true"
+            and setup_type_str in ("breakout", "short_breakdown")
+            and not is_open_drive_window(timezone_calendar.now_et())
+        ):
+            logger.info(f"[OPEN-DRIVE] Entry BLOCKED for {ticker} ({setup_type_str}): outside 09:35-10:00 ET")
+            return False
 
         # ── One entry per ticker per day ─────────────────────────────────
         if ticker in self._daily_entered_tickers:
@@ -1327,6 +1503,7 @@ class TradingLoop:
         atr = float(md.get("atr", 0))
         atr_pct = float(md.get("atr_pct", 0))
 
+        daily_atr_pct = md.get("daily_atr_pct")
         if is_short:
             # ── Short stop: ABOVE entry (buy-to-cover stop) ──────────────
             if stop_loss <= 0 or stop_loss <= entry_price:
@@ -1338,12 +1515,15 @@ class TradingLoop:
                     stop_loss = round(entry_price * 1.05, 2)   # 5% above
                 logger.info(f"{ticker}: SHORT stop missing/invalid, using ATR-based default SL=${stop_loss:.2f}")
 
-            size = self.risk.calculate_short_size(
+            size = _call_with_accepted_kwargs(
+                self.risk.calculate_short_size,
                 portfolio_value=portfolio_value,
                 entry_price=entry_price,
                 stop_price=stop_loss,
                 regime=regime,
                 confidence=conviction,
+                daily_atr_pct=daily_atr_pct,
+                dd_size_mult=dd_mult,
             )
         else:
             # ── Long stop: BELOW entry ────────────────────────────────────
@@ -1356,12 +1536,15 @@ class TradingLoop:
                     stop_loss = round(entry_price * 0.95, 2)   # 5% default
                 logger.info(f"{ticker}: LLM stop missing, using ATR-based default SL=${stop_loss:.2f}")
 
-            size = self.risk.calculate_position_size(
+            size = _call_with_accepted_kwargs(
+                self.risk.calculate_position_size,
                 portfolio_value=portfolio_value,
                 entry_price=entry_price,
                 stop_price=stop_loss,
                 regime=regime,
                 confidence=conviction,
+                daily_atr_pct=daily_atr_pct,
+                dd_size_mult=dd_mult,
             )
 
         if size <= 0:
@@ -1471,7 +1654,7 @@ class TradingLoop:
                 if not self.signal_bus:
                     logger.warning("[PRE-MARKET] Consumer mode without signal_bus — skipping")
                     return
-                brief = await self.signal_bus.get_latest_morning_brief()
+                brief = normalize_brief_doc(await self.signal_bus.get_latest_morning_brief())
                 if not brief or brief.get("brief_date") != today.isoformat():
                     logger.info("[PRE-MARKET] Consumer: waiting for leader's shared morning brief")
                     return
@@ -1498,10 +1681,11 @@ class TradingLoop:
                 regime_data=regime_data,
                 watchlist=BROAD_WATCHLIST,
             )
+            brief = normalize_brief_doc(brief)
 
             # Persist brief to DB for frontend display
             if brief:
-                brief_doc = {
+                brief_doc = normalize_brief_doc({
                     **{k: v for k, v in brief.items() if k != "raw_intel"},
                     "brief_date": today.isoformat(),
                     "raw_intel_summary": {
@@ -1510,7 +1694,7 @@ class TradingLoop:
                         "movers_count": len(brief.get("raw_intel", {}).get("pre_market_movers", [])),
                     },
                     "created_at": datetime.now(timezone.utc).isoformat(),
-                }
+                })
                 await self.db.morning_briefs.insert_one(brief_doc)
                 if self._brain_mode == "leader" and self.signal_bus:
                     await self.signal_bus.publish_morning_brief(brief_doc)
@@ -1525,7 +1709,7 @@ class TradingLoop:
                 })
 
             # Extract brief signals
-            brief_stance      = brief.get("trading_stance", "normal") if brief else "normal"
+            brief_stance, _   = normalize_trading_stance(brief.get("trading_stance", "normal") if brief else "normal")
             brief_top_picks   = picks_to_set(brief.get("top_picks", [])) if brief else set()
             brief_avoid       = picks_to_set(brief.get("avoid_picks", [])) if brief else set()
             brief_hot_sectors = brief.get("hot_sectors", []) if brief else []
@@ -1673,12 +1857,12 @@ class TradingLoop:
             return
         brief_doc = None
         if self._brain_mode == "consumer" and self.signal_bus:
-            brief_doc = await self.signal_bus.get_latest_morning_brief()
+            brief_doc = normalize_brief_doc(await self.signal_bus.get_latest_morning_brief())
             if brief_doc and brief_doc.get("brief_date") != today.isoformat():
                 logger.info("[BRIEF] Shared brief not from today — deferring avoid/top lists")
                 return
         else:
-            brief_doc = await self.db.morning_briefs.find_one({}, sort=[("created_at", -1)])
+            brief_doc = normalize_brief_doc(await self.db.morning_briefs.find_one({}, sort=[("created_at", -1)]))
         if brief_doc:
             self._brief_avoid = picks_to_set(brief_doc.get("avoid_picks", []))
             self._brief_top_picks = picks_to_set(brief_doc.get("top_picks", []))

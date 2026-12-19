@@ -49,6 +49,80 @@ BASE_CONFIG = {
 
 MAX_POSITION_PCT_CAP = 0.35  # no single long exceeds 35% of portfolio
 
+# ── Pulse v2.3 ("Apex OpenDrive") Pareto Frontier profiles ────────────────────
+PULSE_PROFILES = {
+    "apex_opendrive": {
+        "name": "apex_opendrive",
+        "label": "Apex OpenDrive",
+        "risk_pct": 0.010,
+        "max_positions": 4,
+        "exit_mode": "fixed_2r",
+        "orb_bars": 1,
+        "open_drive_only": True,
+        "rvol_rs_gate": True,
+        "dd_caution_pct": -1.25,
+        "dd_halt_pct": -2.25,
+    },
+    "capital_shield": {
+        "name": "capital_shield",
+        "label": "Capital Shield",
+        "risk_pct": 0.0075,
+        "max_positions": 3,
+        "exit_mode": "fixed_2r",
+        "orb_bars": 1,
+        "open_drive_only": True,
+        "rvol_rs_gate": True,
+        "dd_caution_pct": -1.25,
+        "dd_halt_pct": -2.25,
+    },
+    "apex_growth": {
+        "name": "apex_growth",
+        "label": "Apex Growth",
+        "risk_pct": 0.015,
+        "max_positions": 5,
+        "exit_mode": "fixed_2r",
+        "orb_bars": 1,
+        "open_drive_only": True,
+        "rvol_rs_gate": True,
+        "dd_caution_pct": -1.25,
+        "dd_halt_pct": -2.25,
+    },
+}
+
+
+def get_pulse_profile(name: str | None = None) -> dict:
+    """Resolve active Pulse v2.3 profile preset, defaulting to apex_opendrive."""
+    key = (name or os.getenv("PULSE_PROFILE", "apex_opendrive") or "apex_opendrive").strip().lower()
+    return dict(PULSE_PROFILES.get(key, PULSE_PROFILES["apex_opendrive"]))
+
+
+def compute_vol_scale(daily_atr_pct: float | None) -> float:
+    """Inverse Daily-ATR vol targeting clamped to [0.55, 1.25] around 2.5% ATR."""
+    if daily_atr_pct is None:
+        return 1.0
+    val = float(daily_atr_pct)
+    if not math.isfinite(val) or val <= 0:
+        return 1.0
+    return max(0.55, min(1.25, 0.025 / val))
+
+
+def evaluate_intraday_dd_governor(
+    equity: float,
+    sod_equity: float,
+    caution_pct: float = -1.25,
+    halt_pct: float = -2.25,
+) -> dict:
+    """Evaluate 2-step intraday drawdown governor against start-of-day equity."""
+    if sod_equity <= 0:
+        return {"state": "NORMAL", "size_mult": 1.0, "intraday_dd_pct": 0.0}
+    dd_pct = ((equity - sod_equity) / sod_equity) * 100.0
+    rounded_dd = round(dd_pct, 4)
+    if dd_pct <= halt_pct:
+        return {"state": "HALT_ENTRIES", "size_mult": 0.0, "intraday_dd_pct": rounded_dd}
+    if dd_pct <= caution_pct:
+        return {"state": "CAUTION", "size_mult": 0.5, "intraday_dd_pct": rounded_dd}
+    return {"state": "NORMAL", "size_mult": 1.0, "intraday_dd_pct": rounded_dd}
+
 # FINRA Reg Notice 26-10 default-off; configurable for legacy brokers
 PDT_GUARD = os.environ.get("PDT_GUARD", "false").lower() == "true"
 
@@ -222,8 +296,29 @@ class RiskManager:
         """Minimum LLM conviction score for a short to be executed."""
         return _get_profile(regime).get("short_conf", 1.0)
 
-    def calculate_short_size(self, portfolio_value: float, entry_price: float, stop_price: float, regime: str, confidence: float = 0.7) -> int:
+    def evaluate_dd_governor(self, equity: float, sod_equity: float) -> dict:
+        """Evaluate intraday drawdown governor using the active Pulse profile thresholds."""
+        profile = get_pulse_profile()
+        return evaluate_intraday_dd_governor(
+            equity=equity,
+            sod_equity=sod_equity,
+            caution_pct=profile["dd_caution_pct"],
+            halt_pct=profile["dd_halt_pct"],
+        )
+
+    def calculate_short_size(
+        self,
+        portfolio_value: float,
+        entry_price: float,
+        stop_price: float,
+        regime: str,
+        confidence: float = 0.7,
+        daily_atr_pct: float | None = None,
+        dd_size_mult: float = 1.0,
+    ) -> int:
         """Position size for a short. Stop is ABOVE entry (stop_price > entry_price)."""
+        if dd_size_mult <= 0:
+            return 0
         p = _get_profile(regime)
         short_mult = p.get("short_size_mult", 0.0)
         if short_mult == 0.0 or entry_price <= 0 or stop_price <= entry_price:
@@ -238,7 +333,8 @@ class RiskManager:
         else:
             conf_mult = 0.6
 
-        risk_pct = BASE_CONFIG["risk_per_trade_pct"] * short_mult * conf_mult
+        vol_scale = compute_vol_scale(daily_atr_pct)
+        risk_pct = BASE_CONFIG["risk_per_trade_pct"] * short_mult * conf_mult * vol_scale * dd_size_mult
         dollar_risk = portfolio_value * risk_pct
         stop_distance = abs(stop_price - entry_price) / entry_price
         if stop_distance < 0.005:
@@ -250,13 +346,23 @@ class RiskManager:
         if position_value < BASE_CONFIG["min_position_value"]:
             return 0
         shares = int(position_value / entry_price)
-        logger.info(f"Short size: conv={confidence:.2f} short_mult={short_mult}x → ${position_value:,.0f} = {shares} shares @ ${entry_price:.2f} (stop=${stop_price:.2f})")
+        logger.info(
+            f"Short size: conv={confidence:.2f} short_mult={short_mult}x "
+            f"vol={vol_scale:.2f}x dd={dd_size_mult:.2f}x → ${position_value:,.0f} = {shares} shares @ ${entry_price:.2f} (stop=${stop_price:.2f})"
+        )
         return max(1, shares)
 
     # ── Position sizing (portfolio-scaled) ────────────────────────────────
 
     def calculate_position_size(
-        self, portfolio_value: float, entry_price: float, stop_price: float, regime: str, confidence: float = 0.7
+        self,
+        portfolio_value: float,
+        entry_price: float,
+        stop_price: float,
+        regime: str,
+        confidence: float = 0.7,
+        daily_atr_pct: float | None = None,
+        dd_size_mult: float = 1.0,
     ) -> int:
         """Confidence-scaled position sizing.
         
@@ -267,6 +373,8 @@ class RiskManager:
           >= 0.60  →  0.6x  (low-moderate = reduced)
           <  0.60  →  0.3x  (low conviction = minimal skin)
         """
+        if dd_size_mult <= 0:
+            return 0
         p = _get_profile(regime)
         if p["size_mult"] == 0.0 or entry_price <= 0 or stop_price <= 0:
             return 0
@@ -285,8 +393,9 @@ class RiskManager:
         else:
             conf_mult = 0.3
 
-        # Phase1 rocket: 1% risk base
-        risk_pct = BASE_CONFIG["risk_per_trade_pct"] * p["size_mult"] * conf_mult
+        # Phase1 rocket: 1% risk base, scaled by inverse Daily-ATR vol & DD governor
+        vol_scale = compute_vol_scale(daily_atr_pct)
+        risk_pct = BASE_CONFIG["risk_per_trade_pct"] * p["size_mult"] * conf_mult * vol_scale * dd_size_mult
         dollar_risk = portfolio_value * risk_pct
         stop_distance = abs(entry_price - stop_price) / entry_price
 
@@ -306,7 +415,10 @@ class RiskManager:
             return 0
 
         shares = int(position_value / entry_price)
-        logger.info(f"Size calc: conv={confidence:.2f} conf_mult={conf_mult}x regime_mult={p['size_mult']}x → ${position_value:,.0f} = {shares} shares @ ${entry_price:.2f}")
+        logger.info(
+            f"Size calc: conv={confidence:.2f} conf_mult={conf_mult}x regime_mult={p['size_mult']}x "
+            f"vol={vol_scale:.2f}x dd={dd_size_mult:.2f}x → ${position_value:,.0f} = {shares} shares @ ${entry_price:.2f}"
+        )
         return max(1, shares)
 
     # ── Recording ─────────────────────────────────────────────────────────

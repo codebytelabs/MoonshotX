@@ -2,12 +2,42 @@
 from __future__ import annotations
 
 import math
-from datetime import date, datetime, timezone
+import os
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from .base import StrategySignal
 
 _ET = ZoneInfo("America/New_York")
+
+
+def _resolve_orb_bars(md: dict | None = None) -> int:
+    """Return ORB length in 5m bars (1..6), checking md['orb_bars'] then PULSE_ORB_BARS (default 3)."""
+    raw = (md or {}).get("orb_bars")
+    if raw is None or raw == "":
+        raw = os.getenv("PULSE_ORB_BARS", "3")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        val = 3
+    return max(1, min(6, val))
+
+
+def _resolve_daily_atr(md: dict | None, entry_price: float) -> float:
+    """Resolve daily ATR in dollars from md['daily_atr'] or md['daily_atr_pct'] * entry_price."""
+    md = md or {}
+    try:
+        daily_atr = float(md.get("daily_atr") or 0.0)
+    except (TypeError, ValueError):
+        daily_atr = 0.0
+    if daily_atr <= 0.0:
+        try:
+            datr_pct = float(md.get("daily_atr_pct") or 0.0)
+        except (TypeError, ValueError):
+            datr_pct = 0.0
+        if datr_pct > 0.0 and entry_price > 0.0:
+            daily_atr = datr_pct * entry_price
+    return max(0.0, daily_atr)
 
 
 def _parse_ts(t) -> datetime | None:
@@ -34,8 +64,8 @@ def _sort_bars(bars: list[dict]) -> list[dict]:
     return sorted(bars, key=lambda b: _parse_ts(b.get("t")) or datetime.min.replace(tzinfo=timezone.utc))
 
 
-def _session_bars(bars: list[dict]) -> tuple[date, list[dict], list[dict]]:
-    """Return (latest_session_day, regular_session_bars>=09:30_ET, or_bars_in_[09:30,09:45)_ET)."""
+def _session_bars(bars: list[dict], orb_bars: int = 3) -> tuple[date, list[dict], list[dict]]:
+    """Return (latest_session_day, regular_session_bars>=09:30_ET, or_bars_in_[09:30, 09:30+5*orb_bars)_ET)."""
     parsed: list[tuple[datetime, dict]] = []
     for b in bars:
         dt = _parse_ts(b.get("t"))
@@ -43,7 +73,7 @@ def _session_bars(bars: list[dict]) -> tuple[date, list[dict], list[dict]]:
             parsed.append((dt.astimezone(_ET), b))
     session_day = max((dt.date() for dt, _ in parsed), default=datetime.now(_ET).date())
     open_et = datetime(session_day.year, session_day.month, session_day.day, 9, 30, tzinfo=_ET)
-    or_end = datetime(session_day.year, session_day.month, session_day.day, 9, 45, tzinfo=_ET)
+    or_end = open_et + timedelta(minutes=5 * orb_bars)
     sess_bars = [b for dt, b in parsed if dt.date() == session_day and dt >= open_et]
     or_bars = [b for dt, b in parsed if dt.date() == session_day and open_et <= dt < or_end]
     return session_day, sess_bars, or_bars
@@ -141,21 +171,23 @@ class BreakoutStrategy:
 
     async def analyze(self, ticker: str, data_broker, md: dict | None = None) -> StrategySignal | None:
         md = md or {}
+        orb_bars = _resolve_orb_bars(md)
+        min_bars = max(2, orb_bars + 1) if orb_bars < 3 else 4
         try:
             bars = await data_broker.get_bars(ticker, "5Min", 78)
         except Exception:
             return None
-        if not bars or len(bars) < 4:
+        if not bars or len(bars) < min_bars:
             return None
 
         bars = _sort_bars(bars)
-        _, sess_bars, or_bars = _session_bars(bars)
+        _, sess_bars, or_bars = _session_bars(bars, orb_bars=orb_bars)
 
-        if 1 <= len(or_bars) <= 3 and len(sess_bars) > len(or_bars):
+        if 1 <= len(or_bars) <= orb_bars and len(sess_bars) > len(or_bars):
             active_sess = sess_bars
-        elif not sess_bars and len(bars) == 4:
+        elif not sess_bars and ((orb_bars == 1 and len(bars) >= 2) or len(bars) == 4):
             # Compatibility with Phase 1 4-bar mock constructed with fixed UTC-4 offset during EST.
-            or_bars = bars[:3]
+            or_bars = bars[:orb_bars]
             active_sess = bars
         else:
             return None
@@ -208,11 +240,18 @@ class BreakoutStrategy:
         else:
             stop = struct_stop
 
-        if stop >= entry:
-            return None
-        risk = entry - stop
-        if risk < 0.0005 * entry:
-            return None
+        daily_atr = _resolve_daily_atr(md, entry)
+        use_wide_stop = daily_atr > 0.0 or orb_bars == 1 or os.getenv("PULSE_ORB_BARS", "3").strip() == "1"
+        if use_wide_stop:
+            existing_stop_dist = max(0.0, entry - stop)
+            risk = max(0.50 * daily_atr, 0.008 * entry, existing_stop_dist)
+            stop = entry - risk
+        else:
+            if stop >= entry:
+                return None
+            risk = entry - stop
+            if risk < 0.0005 * entry:
+                return None
         tp = entry + 2.0 * risk
 
         conf = 0.72
@@ -225,7 +264,7 @@ class BreakoutStrategy:
         if or_avg_v > 0 and last_v > 2.0 * or_avg_v:
             ta = min(85, ta + 5)
 
-        return StrategySignal(
+        sig = StrategySignal(
             ticker=ticker,
             direction="long",
             setup_type="breakout",
@@ -235,3 +274,9 @@ class BreakoutStrategy:
             ta_score=ta,
             confidence=round(conf, 3),
         )
+        sig.metadata = {
+            "orb_bars": orb_bars,
+            "structural_stop_dist": round(risk, 4),
+            "daily_atr": round(daily_atr, 4),
+        }
+        return sig

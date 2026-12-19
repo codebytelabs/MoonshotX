@@ -106,13 +106,20 @@ const ChartTip = ({ contentStyle = {}, formatter }) => (
 
 export default function Performance() {
   const [perf, setPerf] = useState(null);
+  const [audit, setAudit] = useState(null);
   const [loading, setLoading] = useState(true);
 
   const fetchPerf = useCallback(async () => {
     setLoading(true);
     try {
-      const r = await axios.get(`${API}/performance`);
-      setPerf(r.data);
+      const [perfRes, auditRes] = await Promise.allSettled([
+        axios.get(`${API}/performance`),
+        axios.get(`${API}/research/audit`),
+      ]);
+      if (perfRes.status === 'fulfilled') setPerf(perfRes.value.data);
+      if (auditRes.status === 'fulfilled' && auditRes.value.data?.available !== false) {
+        setAudit(auditRes.value.data);
+      }
     } catch (e) {}
     setLoading(false);
   }, []);
@@ -340,6 +347,191 @@ export default function Performance() {
           </div>
         </>
       )}
+
+      {/* ── QUANT AUDIT v2.3 — 2Y OOS & 2,000-PATH MC CONE ────────────── */}
+      {!loading && audit && Array.isArray(audit.pareto_frontier) && audit.pareto_frontier.length > 0 && (() => {
+        const frontier = audit.pareto_frontier;
+        const selected = frontier.find(p => p.name === audit.selected_profile || p.selected) || frontier[0];
+        const spyOos = audit.benchmarks?.SPY_OOS_2026;
+        const qqqOos = audit.benchmarks?.QQQ_OOS_2026;
+        const profileNames = {
+          P1_Shield_075: 'Capital Shield',
+          P2b_Apex_OpenDrive: 'Apex OpenDrive',
+          P3_Apex_Growth: 'Apex Growth',
+        };
+        const paretoRows = frontier.filter(p => profileNames[p.name]);
+        const displayRows = paretoRows.length > 0 ? paretoRows : frontier;
+        const horizons = selected?.mc?.horizons_2y || {};
+        const mcRows = [
+          { key: '1M', fallback: selected?.mc_2y?.['1m'] },
+          { key: '3M', fallback: selected?.mc_2y?.['3m'] },
+          { key: '1Y', fallback: selected?.mc_2y?.['1y'] },
+        ].map(({ key, fallback }) => {
+          const h = horizons[key];
+          const p5 = h?.p5_pct ?? fallback?.[0];
+          const p50 = h?.p50_pct ?? fallback?.[1];
+          const p95 = h?.p95_pct ?? fallback?.[2];
+          return { key, p5, p50, p95 };
+        });
+        const dd95 = selected?.mc?.dd95_2y_pct ?? selected?.mc_2y?.dd95_1y;
+        const psrVal = selected?.psr_2y ?? selected?.psr;
+        const dsrVal = selected?.dsr_bldp_2y ?? selected?.dsr_bldp;
+        const fmtSigned = (val, suffix = '%') => {
+          if (val == null || Number.isNaN(Number(val))) return '—';
+          const num = Number(val);
+          return `${num >= 0 ? '+' : ''}${num.toFixed(1)}${suffix}`;
+        };
+
+        return (
+          <div data-testid="quant-audit-v23" style={{ marginTop: 24 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
+              <div style={{ fontSize: 8, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.2em' }}>
+                QUANT AUDIT v2.3 — 2Y OOS &amp; 2,000-PATH MC CONE ({audit.dataset?.total_days || 488}D · {audit.dataset?.oos_days || 242}D OOS)
+              </div>
+              {spyOos && qqqOos && (
+                <div style={{ fontSize: 9, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', fontVariantNumeric: 'tabular-nums' }}>
+                  BENCHMARKS OOS · SPY {fmtSigned(spyOos.cagr)} ({spyOos.sharpe >= 0 ? '+' : ''}{Number(spyOos.sharpe).toFixed(2)} SR) · QQQ {fmtSigned(qqqOos.cagr)} ({qqqOos.sharpe >= 0 ? '+' : ''}{Number(qqqOos.sharpe).toFixed(2)} SR)
+                </div>
+              )}
+            </div>
+
+            {/* Selected Profile Headline Strip */}
+            <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', marginBottom: 10 }}>
+              <div style={{
+                padding: '10px 18px',
+                borderBottom: '1px solid var(--border)',
+                background: 'rgba(0,229,255,0.04)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+              }}>
+                <span style={{ fontFamily: 'JetBrains Mono', fontSize: 10, fontWeight: 700, letterSpacing: '0.14em', color: 'var(--primary)' }}>
+                  ACTIVE PROFILE · {(profileNames[selected.name] || selected.name).toUpperCase()}
+                </span>
+                <span style={{ fontFamily: 'JetBrains Mono', fontSize: 9, color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}>
+                  5m Stop-Limit ORB · 09:35–10:00 ET · Fixed 2.0R · 12–16 bps slip
+                </span>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', fontVariantNumeric: 'tabular-nums' }}>
+                {[
+                  { label: 'OOS CAGR', value: fmtSigned(selected.oos?.cagr), color: 'var(--success)', sub: spyOos ? `vs SPY ${fmtSigned(spyOos.cagr)}` : null },
+                  { label: 'OOS SHARPE', value: selected.oos?.sharpe != null ? `${selected.oos.sharpe >= 0 ? '+' : ''}${Number(selected.oos.sharpe).toFixed(2)}` : '—', color: 'var(--success)', sub: qqqOos ? `vs QQQ +${Number(qqqOos.sharpe).toFixed(2)}` : null },
+                  { label: 'CALMAR', value: selected.oos?.calmar != null ? `${selected.oos.calmar >= 0 ? '+' : ''}${Number(selected.oos.calmar).toFixed(2)}` : '—', color: 'var(--primary)', sub: 'OOS CAGR / MaxDD' },
+                  { label: 'OOS MAXDD', value: selected.oos?.max_dd != null ? `${Number(selected.oos.max_dd).toFixed(2)}%` : '—', color: '#FFCC00', sub: spyOos ? `SPY ${Number(spyOos.max_dd).toFixed(2)}%` : null },
+                  { label: 'PSR (2Y)', value: psrVal != null ? Number(psrVal).toFixed(3) : '—', color: 'var(--success)', sub: 'Prob. Sharpe > 0' },
+                  { label: `DSR(${audit.dataset?.n_trials_study || 12})`, value: dsrVal != null ? Number(dsrVal).toFixed(3) : '—', color: 'var(--success)', sub: 'BLdP deflated' },
+                ].map((m, idx) => (
+                  <div key={m.label} style={{ padding: '14px 16px', borderLeft: idx > 0 ? '1px solid var(--border)' : 'none' }}>
+                    <div style={{ fontSize: 8, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.14em', marginBottom: 6 }}>{m.label}</div>
+                    <div style={{ fontSize: 20, fontFamily: 'JetBrains Mono', fontWeight: 300, color: m.color, lineHeight: 1 }}>{m.value}</div>
+                    {m.sub && <div style={{ fontSize: 9, color: 'var(--text-muted)', marginTop: 5, fontFamily: 'JetBrains Mono' }}>{m.sub}</div>}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Pareto Frontier Table + 2,000-Path MC Cone Strip */}
+            <div style={{ display: 'grid', gridTemplateColumns: '1.35fr 1fr', gap: 10 }}>
+              {/* 3-Profile Pareto Frontier */}
+              <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', overflowX: 'auto' }}>
+                <div style={{ padding: '8px 16px', borderBottom: '1px solid var(--border)', fontSize: 9, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.14em' }}>
+                  PARETO FRONTIER (2Y OOS STUDY)
+                </div>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontVariantNumeric: 'tabular-nums' }}>
+                  <thead>
+                    <tr style={{ borderBottom: '1px solid var(--border)' }}>
+                      {['PROFILE', 'OOS CAGR', '2Y SHARPE', 'MAXDD', 'DD95', 'DSR(12)'].map((h, idx) => (
+                        <th key={h} style={{
+                          padding: '7px 12px',
+                          textAlign: idx === 0 ? 'left' : 'right',
+                          fontSize: 8,
+                          color: 'var(--text-muted)',
+                          fontFamily: 'JetBrains Mono',
+                          letterSpacing: '0.12em',
+                          fontWeight: 500,
+                          whiteSpace: 'nowrap',
+                        }}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {displayRows.map((row) => {
+                      const isSel = row.name === audit.selected_profile || row.selected;
+                      const rowDd95 = row.mc?.dd95_2y_pct ?? row.mc_2y?.dd95_1y;
+                      const rowDsr = row.dsr_bldp_2y ?? row.dsr_bldp;
+                      return (
+                        <tr key={row.name} style={{
+                          borderBottom: '1px solid rgba(255,255,255,0.04)',
+                          background: isSel ? 'rgba(0,229,255,0.05)' : 'transparent',
+                        }}>
+                          <td style={{ padding: '9px 12px', fontFamily: 'JetBrains Mono', fontSize: 11, fontWeight: isSel ? 700 : 500, color: isSel ? 'var(--primary)' : 'var(--text-primary)', whiteSpace: 'nowrap' }}>
+                            {profileNames[row.name] || row.name}
+                            {isSel && <span style={{ marginLeft: 6, fontSize: 8, padding: '1px 4px', border: '1px solid rgba(0,229,255,0.35)', color: 'var(--primary)' }}>ACTIVE</span>}
+                          </td>
+                          <td style={{ padding: '9px 12px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 11, color: 'var(--success)' }}>
+                            {fmtSigned(row.oos?.cagr)}
+                          </td>
+                          <td style={{ padding: '9px 12px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 11, color: 'var(--text-primary)' }}>
+                            {row.full?.sharpe != null ? `${row.full.sharpe >= 0 ? '+' : ''}${Number(row.full.sharpe).toFixed(2)}` : '—'}
+                          </td>
+                          <td style={{ padding: '9px 12px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 11, color: '#FFCC00' }}>
+                            {row.oos?.max_dd != null ? `${Number(row.oos.max_dd).toFixed(2)}%` : '—'}
+                          </td>
+                          <td style={{ padding: '9px 12px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 11, color: 'var(--danger)' }}>
+                            {rowDd95 != null ? `${Number(rowDd95).toFixed(2)}%` : '—'}
+                          </td>
+                          <td style={{ padding: '9px 12px', textAlign: 'right', fontFamily: 'JetBrains Mono', fontSize: 11, color: 'var(--success)' }}>
+                            {rowDsr != null ? Number(rowDsr).toFixed(3) : '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* 2,000-Path 5-Day-Block MC Cone */}
+              <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+                <div style={{
+                  padding: '8px 16px',
+                  borderBottom: '1px solid var(--border)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  fontSize: 9,
+                  color: 'var(--text-muted)',
+                  fontFamily: 'JetBrains Mono',
+                  letterSpacing: '0.14em',
+                }}>
+                  <span>MC CONE · {selected?.mc?.n_paths || 2000} PATHS ({selected?.mc?.block_size || 5}D BLOCK)</span>
+                  <span style={{ color: 'var(--danger)', fontVariantNumeric: 'tabular-nums' }}>
+                    DD95 {dd95 != null ? `${Number(dd95).toFixed(2)}%` : '—'}
+                  </span>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', flex: 1, fontVariantNumeric: 'tabular-nums' }}>
+                  {mcRows.map((h, idx) => (
+                    <div key={h.key} style={{ padding: '14px 14px', borderLeft: idx > 0 ? '1px solid var(--border)' : 'none', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+                      <div style={{ fontSize: 9, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.12em', marginBottom: 8 }}>
+                        {h.key} HORIZON
+                      </div>
+                      <div style={{ fontSize: 18, fontFamily: 'JetBrains Mono', fontWeight: 400, color: 'var(--success)', marginBottom: 8 }}>
+                        {fmtSigned(h.p50)}
+                        <span style={{ fontSize: 8, color: 'var(--text-muted)', marginLeft: 4 }}>P50</span>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, fontFamily: 'JetBrains Mono' }}>
+                        <span style={{ color: 'var(--danger)' }}>P5 {fmtSigned(h.p5)}</span>
+                        <span style={{ color: 'var(--primary)' }}>P95 {fmtSigned(h.p95)}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
