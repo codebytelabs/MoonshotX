@@ -62,7 +62,8 @@ class ShortBreakdownStrategy:
                 or_avg_v = sum(or_vols) / len(or_vols) if or_vols else 0.0
                 if or_avg_v > 0:
                     rvol = last_v / or_avg_v
-                    if last_c < or_low and rvol >= 1.5 and last_c < vwap:
+                    min_rvol = 0.0 if orb_bars == 1 else 1.5
+                    if last_c < or_low and last_v > 0 and rvol >= min_rvol and last_c < vwap:
                         or_breakdown = True
 
         last3 = active_sess[-3:] if len(active_sess) >= 3 else active_sess

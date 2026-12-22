@@ -219,7 +219,13 @@ class BreakoutStrategy:
         else:
             vol_baseline = or_avg_v
         last_v = float(last.get("v") or 0)
-        if vol_baseline > 0 and last_v < 1.5 * vol_baseline:
+        # In 5m Opening-Drive mode (orb_bars == 1), bar[0] is the 09:30 opening auction spike
+        # (naturally 2x-4x larger than 09:35-10:00 bars). Volume participation is gated via
+        # multi-day bar0_rvol >= 1.25x instead of demanding 1.5x of the opening auction bar.
+        if orb_bars == 1:
+            if last_v <= 0 and vol_baseline > 0:
+                return None
+        elif vol_baseline > 0 and last_v < 1.5 * vol_baseline:
             return None
 
         fresh = last_c > or_high and prev_c <= or_high

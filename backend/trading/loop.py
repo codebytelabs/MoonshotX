@@ -936,18 +936,37 @@ class TradingLoop:
             logger.info(f"[EOD] {(mins_to_close or 0):.0f}min to close — no new entries")
             return
 
+        orb_only = os.getenv("PULSE_ORB_ONLY", "false").lower() == "true"
+        open_drive_only = os.getenv("PULSE_OPEN_DRIVE_ONLY", "false").lower() == "true"
+        if orb_only and open_drive_only and not is_open_drive_window(et_now):
+            logger.info(
+                f"[OPEN-DRIVE] Entry scan skipped — outside 09:35-10:00 ET ({et_now.strftime('%H:%M')} ET, orb_only=True)"
+            )
+            return
+
         max_pos = self.risk.max_positions(regime, portfolio_value, reversal_day=self._reversal_active)
+        if orb_only:
+            try:
+                from trading.risk import get_pulse_profile
+                prof = get_pulse_profile(getattr(self, "pulse_profile_name", None))
+                max_pos = max(max_pos, int(prof.get("max_positions", max_pos)))
+            except Exception:
+                pass
         high_grade_mode = False
-        if not self.risk.can_add_position(regime, open_count, portfolio_value, reversal_day=self._reversal_active):
+        if open_count >= max_pos or (
+            not orb_only
+            and not self.risk.can_add_position(regime, open_count, portfolio_value, reversal_day=self._reversal_active)
+        ):
             high_grade_mode = True
             logger.info(f"Max positions ({max_pos}) for regime {regime}: {open_count} open. Entering High-Grade Mode.")
 
-        # ── 7b. Entry scan rate limiter: only scan every 5 min ────────────────
+        # ── 7b. Entry scan rate limiter: 1min during OpenDrive, else 3min ────
+        scan_interval = 1 if (orb_only and is_open_drive_window(et_now)) else ENTRY_SCAN_INTERVAL_MINS
         now_utc = datetime.now(timezone.utc)
         if self._brain_mode != "consumer" and self._last_scan_time is not None:
             mins_since_scan = (now_utc - self._last_scan_time).total_seconds() / 60
-            if mins_since_scan < ENTRY_SCAN_INTERVAL_MINS:
-                logger.info(f"Entry scan skipped — {mins_since_scan:.1f}min since last scan (gate={ENTRY_SCAN_INTERVAL_MINS}min)")
+            if mins_since_scan < scan_interval:
+                logger.info(f"Entry scan skipped — {mins_since_scan:.1f}min since last scan (gate={scan_interval}min)")
                 return
 
         # ── 7b. Fire pre-market queue first (entries pre-approved before open) ──
@@ -1000,9 +1019,12 @@ class TradingLoop:
 
         # ── 8b. Scan universe (dynamic count based on regime + portfolio) ─
         n_candidates = self.risk.candidates_to_scan(regime, portfolio_value, reversal_day=self._reversal_active)
+        if orb_only:
+            n_candidates = max(n_candidates, 25)
         if high_grade_mode:
             n_candidates = min(4 if self._reversal_active else 3, n_candidates)
-        candidates = await self.scanner.get_top_candidates(n=n_candidates, min_bayesian=0.45)
+        min_bayes_scan = 0.0 if orb_only else 0.45
+        candidates = await self.scanner.get_top_candidates(n=n_candidates, min_bayesian=min_bayes_scan)
         await self._maybe_refresh_intel_caches(candidates)
         rev_tag = " REVERSAL" if self._reversal_active else ""
         logger.info(f"Scanning {len(candidates)}/{n_candidates} candidates (max_pos={max_pos}, regime={regime}, pv=${portfolio_value:,.0f}, high_grade={high_grade_mode}{rev_tag})")
@@ -1050,8 +1072,11 @@ class TradingLoop:
             mech = await find_mechanical_signal(ticker, self.data_broker, md, regime)
             if mech is not None:
                 mech_setup = str(getattr(mech, "setup_type", "") or "").lower()
+                if orb_only and mech_setup not in ("breakout", "short_breakdown"):
+                    logger.debug(f"[ORB-ONLY] Skipping {ticker} {mech_setup} (non-ORB pod disabled)")
+                    continue
                 if (
-                    os.getenv("PULSE_OPEN_DRIVE_ONLY", "false").lower() == "true"
+                    open_drive_only
                     and mech_setup in ("breakout", "short_breakdown")
                     and not is_open_drive_window(et_now)
                 ):
@@ -1164,6 +1189,9 @@ class TradingLoop:
                         f"conf={mech.confidence:.2f} entry={mech.entry_price} sl={mech.stop_loss}"
                     )
                 continue  # mechanical path handled — skip invent queue
+
+            if orb_only:
+                continue  # Pure Apex OpenDrive mode: ORB breakout/short_breakdown only, no invent LLM churn
 
             if not can_long or is_brief_avoid:
                 continue
@@ -1551,45 +1579,85 @@ class TradingLoop:
             logger.info(f"Entry BLOCKED for {ticker}: position size 0 (px=${entry_price:.2f}, sl=${stop_loss:.2f}, conv={conviction:.2f}, {'short' if is_short else 'long'})")
             return False
 
+        # Ensure clean 2.0R take_profit when missing so bracket + fixed_2r backstop always have a target
+        if take_profit <= 0 and stop_loss > 0 and entry_price > 0:
+            r_dist = abs(entry_price - stop_loss)
+            if r_dist > 0:
+                take_profit = round(entry_price - 2.0 * r_dist, 2) if is_short else round(entry_price + 2.0 * r_dist, 2)
+
+        use_native_bracket = os.getenv("PULSE_EXIT_MODE", "ladder_1r2r").strip().lower() == "fixed_2r"
         order = {}
+        used_bracket = False
         submit_limit = getattr(self.broker, "submit_limit_order", None)
         if callable(submit_limit) and entry_price > 0:
             try:
                 collar_px = marketable_limit_price(side, entry_price)
-                order = await submit_limit(
-                    symbol=ticker,
-                    qty=size,
-                    side=side,
-                    limit_price=collar_px,
-                ) or {}
+                limit_kwargs = {
+                    "symbol": ticker,
+                    "qty": size,
+                    "side": side,
+                    "limit_price": collar_px,
+                }
+                bracket_valid = (
+                    use_native_bracket
+                    and stop_loss > 0
+                    and take_profit > 0
+                    and (
+                        (is_short and stop_loss > collar_px + 0.01 and take_profit < collar_px - 0.01)
+                        or (not is_short and take_profit > collar_px + 0.01 and stop_loss < collar_px - 0.01)
+                    )
+                )
+                if bracket_valid:
+                    limit_kwargs["take_profit_price"] = round(take_profit, 2)
+                    limit_kwargs["stop_loss_price"] = round(stop_loss, 2)
+                order = await _call_with_accepted_kwargs(submit_limit, **limit_kwargs) or {}
+                if order.get("id") and bracket_valid and (
+                    order.get("order_class") == "bracket" or order.get("legs")
+                ):
+                    used_bracket = True
             except Exception as e:
                 logger.warning(f"{ticker}: marketable limit order failed ({e}) — falling back to market order")
                 order = {}
         if not order.get("id"):
-            order = await self.broker.submit_market_order(symbol=ticker, qty=size, side=side) or {}
+            mkt_kwargs = {"symbol": ticker, "qty": size, "side": side}
+            if use_native_bracket and stop_loss > 0 and take_profit > 0 and (
+                (is_short and stop_loss > entry_price + 0.01 and take_profit < entry_price - 0.01)
+                or (not is_short and take_profit > entry_price + 0.01 and stop_loss < entry_price - 0.01)
+            ):
+                mkt_kwargs["take_profit_price"] = round(take_profit, 2)
+                mkt_kwargs["stop_loss_price"] = round(stop_loss, 2)
+            order = await _call_with_accepted_kwargs(self.broker.submit_market_order, **mkt_kwargs) or {}
+            if order.get("id") and (order.get("order_class") == "bracket" or order.get("legs")):
+                used_bracket = True
         if not order.get("id"):
             return False
 
-        # ── Cancel existing orphan stop orders for this ticker ───────────
-        existing_stops = await self.broker.get_orders_for_symbol(ticker, status="open")
-        stop_side = "buy" if is_short else "sell"
-        for old_order in existing_stops:
-            if old_order.get("type") == "stop" and old_order.get("side") == stop_side:
-                cancelled = await self.broker.cancel_order(old_order["id"])
-                if cancelled:
-                    logger.info(f"{ticker}: cancelled orphan stop order {old_order['id'][:8]}")
-
-        # Brief pause so Alpaca paper API registers the market order fill
-        # before accepting a protective stop (avoids 403 Forbidden race condition)
-        await asyncio.sleep(1)
-
         stop_order = {}
-        if is_short:
-            if stop_loss > 0 and stop_loss > entry_price:
-                stop_order = await self.broker.submit_stop_order(symbol=ticker, qty=size, stop_price=stop_loss, side="buy")
+        if used_bracket:
+            for leg in (order.get("legs") or []):
+                if isinstance(leg, dict) and str(leg.get("type") or "").lower() in ("stop", "stop_limit"):
+                    stop_order = leg
+                    break
+            logger.info(f"{ticker}: native bracket order attached (SL=${stop_loss:.2f}, TP=${take_profit:.2f})")
         else:
-            if stop_loss > 0 and stop_loss < entry_price:
-                stop_order = await self.broker.submit_stop_order(symbol=ticker, qty=size, stop_price=stop_loss)
+            # ── Cancel existing orphan stop orders for this ticker ───────────
+            existing_stops = await self.broker.get_orders_for_symbol(ticker, status="open")
+            stop_side = "buy" if is_short else "sell"
+            for old_order in existing_stops:
+                if old_order.get("type") == "stop" and old_order.get("side") == stop_side:
+                    cancelled = await self.broker.cancel_order(old_order["id"])
+                    if cancelled:
+                        logger.info(f"{ticker}: cancelled orphan stop order {old_order['id'][:8]}")
+
+            # Brief pause so Alpaca paper API registers the fill before accepting standalone stop
+            await asyncio.sleep(1)
+
+            if is_short:
+                if stop_loss > 0 and stop_loss > entry_price:
+                    stop_order = await self.broker.submit_stop_order(symbol=ticker, qty=size, stop_price=stop_loss, side="buy")
+            else:
+                if stop_loss > 0 and stop_loss < entry_price:
+                    stop_order = await self.broker.submit_stop_order(symbol=ticker, qty=size, stop_price=stop_loss)
 
         atr_5m = float(md.get("atr", 0) or 0)
         initial_risk = round(abs(entry_price - stop_loss), 4) if stop_loss > 0 else 0.0
@@ -2339,12 +2407,26 @@ class TradingLoop:
                 upsert=True,
             )
 
+        # Guard against closing newly submitted limit orders that haven't filled yet
+        pending_entry_symbols: set[str] = set()
+        try:
+            open_orders = await self.broker.get_orders(status="open")
+            for o in (open_orders or []):
+                if not isinstance(o, dict):
+                    continue
+                otype = str(o.get("type") or "").lower()
+                sym = o.get("symbol")
+                if sym and otype in ("limit", "market"):
+                    pending_entry_symbols.add(sym)
+        except Exception:
+            pending_entry_symbols = set()
+
         # Mark closed positions and record realized PnL
         open_db_positions = await self.db.positions.find({"status": "open"}).to_list(None)
         today_et = timezone_calendar.now_et().date()
         closed_any = False
         for db_pos in open_db_positions:
-            if db_pos["ticker"] not in alpaca_symbols:
+            if db_pos["ticker"] not in alpaca_symbols and db_pos["ticker"] not in pending_entry_symbols:
                 closed_any = True
                 await self.db.positions.update_one(
                     {"_id": db_pos["_id"]},

@@ -482,15 +482,16 @@ class PositionManager:
                 actions_taken.append({"symbol": symbol, "action": "max_loss", "pnl_pct": round(pnl_pct * 100, 2)})
                 continue
 
-            # ── 0b. Quick reversal exit (thesis-is-wrong) ─────────────
-            if hold_min <= QUICK_REVERSAL_WINDOW_MIN and pnl_pct <= -QUICK_REVERSAL_PCT:
+            # ── 0b. Quick reversal exit (skip in fixed_2r — let wide Daily-ATR stops breathe) ─
+            if self.exit_mode != "fixed_2r" and hold_min <= QUICK_REVERSAL_WINDOW_MIN and pnl_pct <= -QUICK_REVERSAL_PCT:
                 logger.warning(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: QUICK REVERSAL ({pnl_pct*100:.1f}% in {hold_min:.0f}min) — thesis wrong, closing")
                 await self._close_full_position(symbol, qty, f"quick_reversal:{pnl_pct*100:.1f}%@{hold_min:.0f}min", unrealized_pnl)
                 actions_taken.append({"symbol": symbol, "action": "quick_reversal", "pnl_pct": round(pnl_pct * 100, 2), "hold_min": round(hold_min)})
                 continue
 
-            # ── 0c. Momentum fade exit ─────────────────────────────
-            if (hold_min >= MOMENTUM_FADE_MIN_HOLD_MIN
+            # ── 0c. Momentum fade exit (skip in fixed_2r — let wide Daily-ATR stops breathe) ──
+            if (self.exit_mode != "fixed_2r"
+                    and hold_min >= MOMENTUM_FADE_MIN_HOLD_MIN
                     and pnl_pct <= -MOMENTUM_FADE_LOSS_PCT
                     and watermark_reversion_pct >= MOMENTUM_FADE_HWM_DROP_PCT):
                 logger.warning(f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: MOMENTUM FADE ({pnl_pct*100:.1f}%, wm_reversion={watermark_reversion_pct*100:.1f}%, held {hold_min:.0f}min) — closing")
@@ -508,8 +509,31 @@ class PositionManager:
                     continue
 
             if self.exit_mode == "fixed_2r":
+                # Software TP/SL backstop in fixed_2r mode (protects if broker bracket leg missing).
+                tp_target = float(track.get("take_profit") or 0.0)
+                if tp_target <= 0 and initial_risk > 0:
+                    tp_target = entry_price - 2.0 * initial_risk if is_short else entry_price + 2.0 * initial_risk
+                sl_target = float(track.get("stop_loss") or 0.0)
+                tp_hit = tp_target > 0 and (current_price <= tp_target if is_short else current_price >= tp_target)
+                sl_hit = sl_target > 0 and (current_price >= sl_target if is_short else current_price <= sl_target)
+                if tp_hit:
+                    logger.info(
+                        f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: FIXED_2R TP hit "
+                        f"(px=${current_price:.2f}, tp=${tp_target:.2f}, r={raw_r:+.2f}R) — closing"
+                    )
+                    await self._close_full_position(symbol, qty, f"fixed_2r_tp:{raw_r:+.2f}R", unrealized_pnl)
+                    actions_taken.append({"symbol": symbol, "action": "fixed_2r_tp", "r": round(raw_r, 2)})
+                    continue
+                if sl_hit:
+                    logger.warning(
+                        f"[PM] {'SHORT' if is_short else 'LONG'} {symbol}: FIXED_2R SL hit "
+                        f"(px=${current_price:.2f}, sl=${sl_target:.2f}, r={raw_r:+.2f}R) — closing"
+                    )
+                    await self._close_full_position(symbol, qty, f"fixed_2r_sl:{raw_r:+.2f}R", unrealized_pnl)
+                    actions_taken.append({"symbol": symbol, "action": "fixed_2r_sl", "r": round(raw_r, 2)})
+                    continue
                 logger.debug(
-                    f"[PM] {symbol}: fixed_2r mode — skipping partial ladder / stop ratchets (current_r={raw_r:.2f})"
+                    f"[PM] {symbol}: fixed_2r mode — holding cleanly for TP/SL/EOD (current_r={raw_r:.2f})"
                 )
             elif initial_risk > 0:
                 r_actions = await self._manage_r_exits(

@@ -768,7 +768,7 @@ class UniverseScanner:
             return []
 
     async def _enrich_bar0_rvol(self, payloads: List[dict]) -> None:
-        """Enrich scanned payloads with opening 5m bar RVOL from data_broker when available."""
+        """Enrich scanned payloads with same-feed opening 5m bar RVOL from data_broker."""
         if not self.data_broker or not payloads:
             return
         syms = [p["ticker"] for p in payloads if isinstance(p, dict) and p.get("ticker")]
@@ -781,8 +781,8 @@ class UniverseScanner:
 
         bars_by_sym: Dict[str, list[dict]] = {}
         if hasattr(self.data_broker, "get_market_bars_range"):
-            for i in range(0, len(syms), 25):
-                chunk = syms[i:i + 25]
+            for i in range(0, len(syms), 10):
+                chunk = syms[i:i + 10]
                 try:
                     raw = await self.data_broker.get_market_bars_range(chunk, "5Min", start_iso, end_iso)
                     if isinstance(raw, dict):
@@ -798,11 +798,20 @@ class UniverseScanner:
             except Exception as e:
                 logger.debug(f"bar0_rvol single fetch failed for {syms[0]}: {e}")
 
+        is_iex_feed = str(getattr(self.data_broker, "data_feed", "") or "").strip().lower() == "iex"
         for p in payloads:
             sym = p.get("ticker")
             bars = bars_by_sym.get(sym) if sym else None
             if bars:
-                p["bar0_rvol"] = compute_bar0_rvol(bars, avg_daily_vol=_safe_float(p.get("avg_daily_vol"), 0.0))
+                # Never divide Alpaca IEX 5m bar volume (~2-5% of market) by yfinance SIP avg_daily_vol.
+                # Only use same-feed prior 09:30 bars on IEX; fall back cleanly to SIP volume_ratio if <2 days.
+                fallback_daily_vol = 0.0 if is_iex_feed else _safe_float(p.get("avg_daily_vol"), 0.0)
+                rvol_val = compute_bar0_rvol(bars, avg_daily_vol=fallback_daily_vol)
+                if is_iex_feed and rvol_val == 1.0:
+                    sip_vol_ratio = _safe_float(p.get("volume_ratio"), 1.0)
+                    if sip_vol_ratio > 0:
+                        rvol_val = round(sip_vol_ratio, 3)
+                p["bar0_rvol"] = rvol_val
 
     async def get_ranked(self, n: int = 50, regime: str = "neutral") -> List[dict]:
         """Discover universe, fetch data, rank by composite score."""

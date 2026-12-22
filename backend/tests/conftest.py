@@ -6,6 +6,7 @@ import pytest
 _PULSE_V23_ENV_KEYS = (
     "PULSE_PROFILE",
     "PULSE_ORB_BARS",
+    "PULSE_ORB_ONLY",
     "PULSE_EXIT_MODE",
     "PULSE_OPEN_DRIVE_ONLY",
     "PULSE_RVOL_RS_GATE",

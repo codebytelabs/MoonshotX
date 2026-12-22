@@ -26,7 +26,12 @@ class AlpacaClient:
 
     def _post(self, path: str, data: dict) -> Any:
         r = self.session.post(f"{self.base_url}{path}", json=data, timeout=15)
-        r.raise_for_status()
+        if not r.ok:
+            body = (r.text or "")[:300]
+            raise requests.HTTPError(
+                f"{r.status_code} Client Error for url: {r.url} — {body}",
+                response=r,
+            )
         return r.json()
 
     def _delete(self, path: str) -> int:
@@ -278,15 +283,30 @@ class AlpacaClient:
             return []
 
     async def get_market_bars_range(self, symbols: list[str], timeframe: str, start: str, end: str) -> dict:
-        """Get historical bars for multiple symbols in a specific time range."""
+        """Get historical bars for multiple symbols in a specific time range (paginated)."""
+        if not symbols:
+            return {}
         try:
+            merged: dict[str, list[dict]] = {}
             syms = ",".join(symbols)
-            # URL encode start and end if necessary, but Alpaca usually takes ISO standard formats
-            data = await asyncio.to_thread(
-                self._data_get,
-                f"/v2/stocks/bars?symbols={syms}&timeframe={timeframe}&start={start}&end={end}&limit=10000&feed={self.data_feed}"
-            )
-            return data.get("bars", {})
+            page_token: Optional[str] = None
+            for _ in range(10):
+                url = (
+                    f"/v2/stocks/bars?symbols={syms}&timeframe={timeframe}"
+                    f"&start={start}&end={end}&limit=10000&feed={self.data_feed}"
+                )
+                if page_token:
+                    url += f"&page_token={page_token}"
+                data = await asyncio.to_thread(self._data_get, url)
+                bars = data.get("bars") or {}
+                if isinstance(bars, dict):
+                    for sym, sym_bars in bars.items():
+                        if sym_bars:
+                            merged.setdefault(sym, []).extend(sym_bars)
+                page_token = data.get("next_page_token")
+                if not page_token:
+                    break
+            return merged
         except Exception as e:
-            logger.warning(f"get_market_bars_range {syms} error: {e}")
+            logger.warning(f"get_market_bars_range {','.join(symbols)} error: {e}")
             return {}
