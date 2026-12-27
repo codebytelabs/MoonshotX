@@ -46,6 +46,29 @@ def picks_to_set(picks: list | None) -> set[str]:
     return set(normalize_pick_tickers(picks))
 
 
+def _collapse_stance_prose(norm: str) -> str:
+    """Collapse long or punctuated trading_stance prose into a canonical short token."""
+    if any(k in norm for k in ("sit_out", "stand_down", "stay_out")):
+        return "sit_out"
+    if any(k in norm for k in ("cautiously_bullish", "modestly_bullish")):
+        return "cautiously_bullish"
+    if "cautiously_bearish" in norm:
+        return "cautiously_bearish"
+    if "cautiously_neutral" in norm:
+        return "cautiously_neutral"
+    if any(k in norm for k in ("defensive", "selective", "cautious")):
+        return "defensive"
+    if any(k in norm for k in ("bullish", "risk_on", "aggressive")):
+        return "bullish"
+    if any(k in norm for k in ("bearish", "risk_off")):
+        return "bearish"
+    return "neutral"
+
+
+def _is_prose_stance(norm: str) -> bool:
+    return len(norm) > 28 or any(ch in norm for ch in (",", ".", ";"))
+
+
 def normalize_trading_stance(raw) -> tuple[str, dict | None]:
     """Normalize trading_stance from dict/str/other into (stance_str, detail_dict_or_none)."""
     if isinstance(raw, dict):
@@ -55,26 +78,29 @@ def normalize_trading_stance(raw) -> tuple[str, dict | None]:
             if isinstance(val, str) and val.strip():
                 candidate = val
                 break
-        stance = (
-            str(candidate).strip().lower().replace(" ", "_").replace("-", "_")
-            if candidate is not None
-            else "neutral"
-        ) or "neutral"
-        return stance, raw
+        if candidate is None:
+            return "neutral", raw
+        norm = candidate.strip().lower().replace(" ", "_").replace("-", "_") or "neutral"
+        if _is_prose_stance(norm):
+            return _collapse_stance_prose(norm), raw
+        return norm, raw
     if isinstance(raw, str):
-        stance = raw.strip().lower().replace(" ", "_").replace("-", "_") or "neutral"
-        return stance, None
+        raw_clean = raw.strip()
+        norm = raw_clean.lower().replace(" ", "_").replace("-", "_") or "neutral"
+        if _is_prose_stance(norm):
+            return _collapse_stance_prose(norm), {"raw_stance": raw_clean}
+        return norm, None
     return "neutral", None
 
 
 def normalize_brief_doc(doc: dict | None) -> dict | None:
-    """Normalize a morning brief document in a shallow copy, healing dict trading_stance."""
+    """Normalize a morning brief document in a shallow copy, healing dict/prose trading_stance."""
     if doc is None or not isinstance(doc, dict):
         return doc
     out = dict(doc)
     stance, detail = normalize_trading_stance(out.get("trading_stance"))
     out["trading_stance"] = stance
-    if detail is not None:
+    if detail is not None and not isinstance(out.get("stance_detail"), dict):
         out["stance_detail"] = detail
     return out
 

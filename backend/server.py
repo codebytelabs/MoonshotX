@@ -29,6 +29,38 @@ db = _client[os.environ["DB_NAME"]]
 # ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger("moonshotx.server")
+
+
+class _IgnoreBenignWsPingTimeoutFilter(logging.Filter):
+    """Suppress noisy asyncio logs for benign websockets keepalive/close timeouts."""
+
+    _BENIGN_MARKERS = ("keepalive ping timeout", "no close frame received")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            msg = str(getattr(record, "msg", ""))
+        exc_type_name = ""
+        exc_text = ""
+        exc_info = getattr(record, "exc_info", None)
+        if exc_info and isinstance(exc_info, tuple) and len(exc_info) >= 2 and exc_info[1] is not None:
+            exc_type_name = type(exc_info[1]).__name__
+            exc_text = str(exc_info[1])
+        is_conn_closed = (
+            exc_type_name == "ConnectionClosedError"
+            or "ConnectionClosedError" in msg
+        )
+        if not is_conn_closed:
+            return True
+        haystack = f"{msg}\n{exc_text}".lower()
+        return not any(marker in haystack for marker in self._BENIGN_MARKERS)
+
+
+_asyncio_logger = logging.getLogger("asyncio")
+if not any(isinstance(f, _IgnoreBenignWsPingTimeoutFilter) for f in _asyncio_logger.filters):
+    _asyncio_logger.addFilter(_IgnoreBenignWsPingTimeoutFilter())
+
 ACCOUNT_LABEL = os.environ.get("ACCOUNT_LABEL", "default")
 BRAIN_MODE = os.environ.get("BRAIN_MODE", "standalone").lower()
 

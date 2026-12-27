@@ -96,6 +96,7 @@ class BayesianDecisionEngineUS:
         swarm_weight: float = 0.30,
         timemachine: Any = None,
         tm_weight: float = 0.45,
+        mechanical: bool = False,
     ) -> dict:
         setup_type = str(setup.get("setup_type") or "neutral")
         regime = str(setup.get("regime") or "neutral").strip().lower()
@@ -139,7 +140,11 @@ class BayesianDecisionEngineUS:
             if verdict == "veto":
                 return {"action": "reject", "posterior": 0.0, "prior": round(p0, 4)}
             if verdict == "wait":
-                return {"action": "wait", "posterior": 0.0, "prior": round(p0, 4)}
+                if mechanical:
+                    # Swarm is veto-only for mechanical setups; soften wait instead of hard-killing.
+                    log_odds += -0.25
+                else:
+                    return {"action": "wait", "posterior": 0.0, "prior": round(p0, 4)}
             if verdict == "proceed_reduced":
                 log_odds += -0.45
             log_odds += conf_adj * swarm_weight * 2.0

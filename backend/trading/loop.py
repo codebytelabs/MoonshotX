@@ -641,7 +641,13 @@ class TradingLoop:
             logger.warning(f"[BATCH GATE] _batch_screen failed ({exc}) — falling back to Bayesian top-{max_keep}")
         return batch_payload[:max_keep]
 
-    def _bayesian_decide(self, md: dict, swarm_advice=None, timemachine_res=None) -> dict:
+    def _bayesian_decide(
+        self,
+        md: dict,
+        swarm_advice=None,
+        timemachine_res=None,
+        mechanical: bool = False,
+    ) -> dict:
         decide_fn = self.bayesian.decide
         try:
             sig = inspect.signature(decide_fn)
@@ -652,15 +658,25 @@ class TradingLoop:
                 kwargs["swarm_advice"] = swarm_advice
             if has_var_kw or "timemachine" in params:
                 kwargs["timemachine"] = timemachine_res
+            if has_var_kw or "mechanical" in params:
+                kwargs["mechanical"] = mechanical
             return decide_fn(md, **kwargs)
         except (TypeError, ValueError):
             try:
-                return decide_fn(md, swarm_advice=swarm_advice, timemachine=timemachine_res)
+                return decide_fn(
+                    md,
+                    swarm_advice=swarm_advice,
+                    timemachine=timemachine_res,
+                    mechanical=mechanical,
+                )
             except TypeError:
                 try:
-                    return decide_fn(md, swarm_advice=swarm_advice)
+                    return decide_fn(md, swarm_advice=swarm_advice, timemachine=timemachine_res)
                 except TypeError:
-                    return decide_fn(md)
+                    try:
+                        return decide_fn(md, swarm_advice=swarm_advice)
+                    except TypeError:
+                        return decide_fn(md)
 
     def _min_long_conviction(self, ticker: str, regime: str | None = None, mechanical: bool = False) -> float:
         """Minimum conviction for long entries — regime-aware floors."""
@@ -1046,7 +1062,7 @@ class TradingLoop:
             if ticker in open_tickers:
                 continue
             is_brief_avoid = ticker in self._brief_avoid
-            if is_brief_avoid and not can_short:
+            if is_brief_avoid and not can_short and not orb_only:
                 logger.info(f"Brief avoid {ticker}: on today's morning brief avoid list")
                 continue
             sector_ok, sector_reason = can_add_to_sector(ticker, open_positions, regime)
@@ -1089,8 +1105,8 @@ class TradingLoop:
                 is_short_mech = mech_dir == "short"
                 if is_short_mech and not can_short:
                     continue
-                if not is_short_mech and (not can_long or is_brief_avoid):
-                    if is_brief_avoid:
+                if not is_short_mech and (not can_long or (is_brief_avoid and not orb_only)):
+                    if is_brief_avoid and not orb_only:
                         logger.info(f"Brief avoid {ticker}: blocking LONG mechanical signal")
                     continue
 
@@ -1118,13 +1134,20 @@ class TradingLoop:
                 md["setup_type"] = mech.setup_type
                 md["ta_score"] = mech.ta_score
 
-                tm = await timemachine.evaluate_signal_timemachine(self.data_broker, mech)
-                if tm.ok and not tm.passed:
+                if orb_only and mech_setup in ("breakout", "short_breakdown"):
+                    tm = None
+                    tm_dict = {"ok": False, "skipped": True, "reason": "orb_only_bypass"}
                     logger.info(
-                        f"[TM] REJECT {ticker} E[R]={tm.expected_r:+.2f} edge={tm.edge_pp:+.1%}"
+                        f"[TM] Bypass {ticker} ({mech_setup}): PULSE_ORB_ONLY=true"
                     )
-                    continue
-                tm_dict = asdict(tm)
+                else:
+                    tm = await timemachine.evaluate_signal_timemachine(self.data_broker, mech)
+                    if tm.ok and not tm.passed:
+                        logger.info(
+                            f"[TM] REJECT {ticker} E[R]={tm.expected_r:+.2f} edge={tm.edge_pp:+.1%}"
+                        )
+                        continue
+                    tm_dict = asdict(tm)
                 md["timemachine"] = tm_dict
 
                 # Swarm veto-only for mechanical (prefer compact/v2 with full quant context)
@@ -1154,7 +1177,12 @@ class TradingLoop:
                     except Exception as e:
                         logger.warning(f"[MECH] Swarm veto check failed {ticker}: {e} — fail-open")
 
-                bayesian_dec = self._bayesian_decide(md, swarm_advice=advice_or_none, timemachine_res=tm)
+                bayesian_dec = self._bayesian_decide(
+                    md,
+                    swarm_advice=advice_or_none,
+                    timemachine_res=tm,
+                    mechanical=True,
+                )
                 bayesian_action = bayesian_dec.get("action", "proceed")
                 bayesian_posterior = float(bayesian_dec.get("posterior", mech.confidence) or 0.0)
                 if bayesian_action == "wait" or (

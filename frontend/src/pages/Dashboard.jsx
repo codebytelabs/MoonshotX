@@ -19,16 +19,47 @@ function StatCard({ label, value, sub, color = 'var(--text-primary)', testId }) 
       style={{
         background: 'var(--surface)',
         border: '1px solid var(--border)',
-        padding: '16px 20px',
+        padding: '14px 12px',
+        minWidth: 0,
+        overflow: 'hidden',
       }}
     >
-      <div style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', letterSpacing: '0.15em', marginBottom: 8 }}>
+      <div style={{
+        fontSize: 10,
+        color: 'var(--text-muted)',
+        fontFamily: 'JetBrains Mono',
+        letterSpacing: '0.1em',
+        marginBottom: 8,
+        whiteSpace: 'nowrap',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+      }}>
         {label}
       </div>
-      <div style={{ fontSize: 24, fontFamily: 'JetBrains Mono', fontWeight: 300, color, marginBottom: 2 }}>
+      <div style={{
+        fontSize: 'clamp(15px, 1.35vw, 21px)',
+        fontFamily: 'JetBrains Mono',
+        fontWeight: 300,
+        fontVariantNumeric: 'tabular-nums',
+        letterSpacing: '-0.02em',
+        lineHeight: 1.2,
+        whiteSpace: 'nowrap',
+        color,
+        marginBottom: 2,
+      }}>
         {value}
       </div>
-      {sub && <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{sub}</div>}
+      {sub && (
+        <div style={{
+          fontSize: 11,
+          color: 'var(--text-muted)',
+          whiteSpace: 'nowrap',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+        }}>
+          {sub}
+        </div>
+      )}
     </div>
   );
 }
@@ -392,7 +423,7 @@ export default function Dashboard() {
       )}
 
       {/* Stats Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 mb-5">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-2 2xl:gap-3 mb-5">
         <StatCard
           testId="portfolio-value-stat"
           label="PORTFOLIO VALUE"
@@ -403,14 +434,14 @@ export default function Dashboard() {
         <StatCard
           testId="total-pnl-stat"
           label="TOTAL P&L"
-          value={perf && perf.total_gain !== undefined ? `${perf.total_gain >= 0 ? '+' : ''}$${perf.total_gain.toFixed(2)}` : '—'}
+          value={perf && perf.total_gain !== undefined ? `${perf.total_gain >= 0 ? '+' : '-'}$${Math.abs(perf.total_gain).toFixed(2)}` : '—'}
           sub={perf ? `${perf.roi >= 0 ? '+' : ''}${perf.roi.toFixed(2)}% all-time` : ''}
           color={perf && perf.total_gain >= 0 ? 'var(--success)' : 'var(--danger)'}
         />
         <StatCard
           testId="daily-pnl-stat"
           label="DAILY P&L"
-          value={perf && perf.daily ? `${perf.daily.total_pnl >= 0 ? '+' : ''}$${perf.daily.total_pnl.toFixed(2)}` : '—'}
+          value={perf && perf.daily ? `${perf.daily.total_pnl >= 0 ? '+' : '-'}$${Math.abs(perf.daily.total_pnl).toFixed(2)}` : '—'}
           sub="Realized today"
           color={perf && perf.daily && perf.daily.total_pnl >= 0 ? 'var(--success)' : 'var(--danger)'}
         />

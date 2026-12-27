@@ -60,10 +60,17 @@ _LEVERAGED_ETFS = {
     "NUGT", "DUST", "JNUG", "JDST", "TECL", "TECS", "FAS", "FAZ",
     "ERX", "ERY", "NAIL", "DRV", "CURE", "DPST", "BITO",
     "UVIX", "VXX", "VIXY", "SVOL",  # volatility products
+    # Single-stock leveraged/inverse ETFs & spot crypto ETFs
+    "NVDL", "NVDX", "NVDS", "NVDQ", "CONL", "MSTU", "MSTX", "MSTZ",
+    "TSLT", "TSLZ", "AMDL", "AMDD", "AAPU", "AAPD", "MSFU", "GGLL",
+    "METU", "PLTU", "ASTX", "IBIT", "FBTC", "ETHA", "ARKB", "GBTC", "ETHE",
 }
 
 def _is_tradeable_ticker(sym: str) -> bool:
-    """Filter out warrants, units, rights, leveraged ETFs, and malformed tickers."""
+    """Filter out warrants, units, rights, leveraged/crypto ETFs, and malformed tickers."""
+    if not isinstance(sym, str):
+        return False
+    sym = sym.strip().upper()
     if not sym or len(sym) > 5:
         return False
     if sym in _BLOCKED_TICKERS:
