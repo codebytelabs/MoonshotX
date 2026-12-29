@@ -61,9 +61,10 @@ _LEVERAGED_ETFS = {
     "ERX", "ERY", "NAIL", "DRV", "CURE", "DPST", "BITO",
     "UVIX", "VXX", "VIXY", "SVOL",  # volatility products
     # Single-stock leveraged/inverse ETFs & spot crypto ETFs
-    "NVDL", "NVDX", "NVDS", "NVDQ", "CONL", "MSTU", "MSTX", "MSTZ",
+    "NVDL", "NVDX", "NVDS", "NVDQ", "CONL", "MSTU", "MSTX", "MSTZ", "MSTL",
     "TSLT", "TSLZ", "AMDL", "AMDD", "AAPU", "AAPD", "MSFU", "GGLL",
-    "METU", "PLTU", "ASTX", "IBIT", "FBTC", "ETHA", "ARKB", "GBTC", "ETHE",
+    "METU", "PLTU", "PLTZ", "ASTX", "IONX", "IONL", "IONZ", "RKLX",
+    "SOFX", "SMCX", "SMCL", "IBIT", "FBTC", "ETHA", "ARKB", "GBTC", "ETHE",
 }
 
 def _is_tradeable_ticker(sym: str) -> bool:
@@ -77,9 +78,12 @@ def _is_tradeable_ticker(sym: str) -> bool:
         return False
     if sym in _LEVERAGED_ETFS:
         return False
-    for sfx in _SKIP_SUFFIXES:
-        if sym.endswith(sfx) and len(sym) > len(sfx):
-            return False
+    # Nasdaq warrant/unit/right suffixes apply to 5-char tickers (e.g. SPACW) or WS suffix,
+    # never 2-4 char common stocks like PLTR, UBER, FSLR, SNOW, MSTR, MU, NOW.
+    if sym.endswith("WS") and len(sym) > 2:
+        return False
+    if len(sym) == 5 and sym.endswith(("W", "U", "R", "Z")):
+        return False
     if any(c.isdigit() for c in sym):
         return False
     return True
@@ -319,6 +323,42 @@ def compute_daily_atr(hist: pd.DataFrame, price: float = 0.0) -> tuple[float, fl
     return round(daily_atr, 4), round(daily_atr_pct, 6)
 
 
+def compute_parkinson_vol(hist: pd.DataFrame) -> tuple[float, float]:
+    """Strictly causal Parkinson range volatility (completed prior days only).
+
+    Returns (parkinson_vol_pct, parkinson_vol_ratio) where:
+      - parkinson_vol_pct = 1.55 * (0.45 * ewm_5d(pk) + 0.55 * ewm_22d(pk)) in ATR-equiv decimal units
+      - parkinson_vol_ratio = ewm_5d(pk) / ewm_22d(pk) (> 1.30 signals short-term vol expansion)
+    Uses hist.iloc[:-1] so intraday incomplete bars never leak into today's sizing/regime throttle.
+    """
+    if hist is None or not isinstance(hist, pd.DataFrame) or len(hist) < 6:
+        return 0.0, 1.0
+    if not all(col in hist.columns for col in ("High", "Low")):
+        return 0.0, 1.0
+
+    past = hist.iloc[:-1]
+    h = np.asarray(past["High"], dtype=np.float64)
+    l = np.asarray(past["Low"], dtype=np.float64)
+    valid = np.isfinite(h) & np.isfinite(l) & (h > 0) & (l > 0) & (h >= l)
+    if int(valid.sum()) < 5:
+        return 0.0, 1.0
+
+    pk = np.log(h[valid] / l[valid]) / math.sqrt(4.0 * math.log(2.0))
+    lam5 = 1.0 - 2.0 / 6.0
+    lam22 = 1.0 - 2.0 / 23.0
+    e5 = float(pk[0])
+    e22 = float(pk[0])
+    for x in pk[1:]:
+        xv = float(x)
+        e5 = lam5 * e5 + (1.0 - lam5) * xv
+        e22 = lam22 * e22 + (1.0 - lam22) * xv
+
+    pk_sigma = max(0.005, 0.45 * e5 + 0.55 * e22)
+    pk_atr_equiv_pct = 1.55 * pk_sigma
+    pk_ratio = (e5 / e22) if e22 > 1e-6 else 1.0
+    return round(_safe_float(pk_atr_equiv_pct, 0.0), 6), round(_safe_float(pk_ratio, 1.0), 4)
+
+
 def compute_bar0_rvol(bars_5m, avg_daily_vol: float = 0.0) -> float:
     """Compute opening 5m bar (09:30-09:35 ET) volume vs 10d average opening 5m volume."""
     if bars_5m is None:
@@ -430,9 +470,10 @@ def _get_spy_benchmark_returns() -> tuple[float, float]:
 
         spy_1d = 0.0
         spy_5d = 0.0
+        spy_pk_ratio = 1.0
         is_error = False
         try:
-            hist = yf.Ticker("SPY").history(period="1mo", interval="1d")
+            hist = yf.Ticker("SPY").history(period="2mo", interval="1d")
             if hist is not None and not hist.empty and "Close" in hist.columns and len(hist) >= 2:
                 close = hist["Close"]
                 c_now = _safe_float(close.iloc[-1], 0.0)
@@ -443,6 +484,7 @@ def _get_spy_benchmark_returns() -> tuple[float, float]:
                     c_5 = _safe_float(close.iloc[-5], 0.0)
                     if c_5 > 0 and c_now > 0:
                         spy_5d = _safe_float((c_now - c_5) / c_5, 0.0)
+                _, spy_pk_ratio = compute_parkinson_vol(hist)
             else:
                 is_error = True
         except Exception as e:
@@ -451,9 +493,16 @@ def _get_spy_benchmark_returns() -> tuple[float, float]:
 
         _SPY_BENCHMARK_CACHE["spy_1d_ret"] = spy_1d
         _SPY_BENCHMARK_CACHE["spy_5d_ret"] = spy_5d
+        _SPY_BENCHMARK_CACHE["spy_pk_vol_ratio"] = spy_pk_ratio
         _SPY_BENCHMARK_CACHE["is_error"] = is_error
         _SPY_BENCHMARK_CACHE["updated_at"] = now
         return spy_1d, spy_5d
+
+
+def get_spy_parkinson_vol_ratio() -> float:
+    """Return cached SPY causal Parkinson fast/slow vol ratio (pk_5d / pk_22d)."""
+    _get_spy_benchmark_returns()
+    return _safe_float(_SPY_BENCHMARK_CACHE.get("spy_pk_vol_ratio"), 1.0)
 
 
 def _fetch_stock_data(ticker: str, regime: str = "neutral", bars_5m=None) -> dict:
@@ -494,6 +543,7 @@ def _fetch_stock_data(ticker: str, regime: str = "neutral", bars_5m=None) -> dic
         atr = float(tr.rolling(14).mean().iloc[-1]) if len(tr) >= 14 else float(tr.mean())
         atr_pct = atr / price if price > 0 else 0.0
         daily_atr, daily_atr_pct = compute_daily_atr(hist, price=price)
+        parkinson_vol_pct, parkinson_vol_ratio = compute_parkinson_vol(hist)
         bar0_rvol = compute_bar0_rvol(bars_5m, avg_daily_vol=avg_vol)
 
         gap_pct = float((open_today - prev_close) / prev_close) if (len(close) >= 2 and prev_close > 0) else 0.0
@@ -624,6 +674,9 @@ def _fetch_stock_data(ticker: str, regime: str = "neutral", bars_5m=None) -> dic
             "atr_pct": round(atr_pct * 100, 2),
             "daily_atr": daily_atr,
             "daily_atr_pct": daily_atr_pct,
+            "parkinson_vol_pct": parkinson_vol_pct,
+            "parkinson_vol_ratio": parkinson_vol_ratio,
+            "spy_pk_vol_ratio": _safe_float(_SPY_BENCHMARK_CACHE.get("spy_pk_vol_ratio"), 1.0),
             "bar0_rvol": bar0_rvol,
             "avg_daily_vol": round(_safe_float(avg_vol, 0.0), 2),
             "atr_ok": atr_ok,
@@ -848,7 +901,17 @@ class UniverseScanner:
         viable = [r["ticker"] for r in ranked if r["bayesian_score"] >= min_bayesian]
         return viable[:n]
 
-    async def get_ticker_data(self, ticker: str) -> dict:
+    async def get_ticker_data(self, ticker: str, max_cache_age_sec: float = 120.0) -> dict:
+        """Return ticker scan payload, reusing fresh ranked scan cache to eliminate serial Open-Drive lag."""
+        sym = str(ticker or "").strip().upper()
+        if sym and max_cache_age_sec > 0:
+            now = datetime.now(timezone.utc)
+            for cached in _SCORE_CACHE.values():
+                updated_at = cached.get("updated_at")
+                if isinstance(updated_at, datetime) and (now - updated_at).total_seconds() < max_cache_age_sec:
+                    for item in (cached.get("data") or []):
+                        if isinstance(item, dict) and item.get("ticker") == sym and item.get("error") is None:
+                            return dict(item)
         md = await asyncio.to_thread(_fetch_stock_data, ticker)
         if isinstance(md, dict) and md.get("error") is None:
             await self._enrich_bar0_rvol([md])

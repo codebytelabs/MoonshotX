@@ -1560,6 +1560,17 @@ class TradingLoop:
         atr_pct = float(md.get("atr_pct", 0))
 
         daily_atr_pct = md.get("daily_atr_pct")
+        parkinson_vol_pct = md.get("parkinson_vol_pct")
+        try:
+            from trading.risk import compute_vol_regime_mult
+            vol_regime_mult = compute_vol_regime_mult(md.get("spy_pk_vol_ratio"))
+        except Exception:
+            vol_regime_mult = 1.0
+        if vol_regime_mult < 1.0:
+            logger.info(
+                f"{ticker}: SPY Parkinson vol expansion throttle active "
+                f"(ratio={md.get('spy_pk_vol_ratio')} > 1.30 → {vol_regime_mult:.2f}x size)"
+            )
         if is_short:
             # ── Short stop: ABOVE entry (buy-to-cover stop) ──────────────
             if stop_loss <= 0 or stop_loss <= entry_price:
@@ -1580,6 +1591,8 @@ class TradingLoop:
                 confidence=conviction,
                 daily_atr_pct=daily_atr_pct,
                 dd_size_mult=dd_mult,
+                parkinson_vol_pct=parkinson_vol_pct,
+                vol_regime_mult=vol_regime_mult,
             )
         else:
             # ── Long stop: BELOW entry ────────────────────────────────────
@@ -1601,6 +1614,8 @@ class TradingLoop:
                 confidence=conviction,
                 daily_atr_pct=daily_atr_pct,
                 dd_size_mult=dd_mult,
+                parkinson_vol_pct=parkinson_vol_pct,
+                vol_regime_mult=vol_regime_mult,
             )
 
         if size <= 0:

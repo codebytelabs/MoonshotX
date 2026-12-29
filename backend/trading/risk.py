@@ -106,6 +106,23 @@ def compute_vol_scale(daily_atr_pct: float | None) -> float:
     return max(0.55, min(1.25, 0.025 / val))
 
 
+def compute_vol_regime_mult(
+    spy_pk_vol_ratio: float | None,
+    threshold: float = 1.30,
+    cut_mult: float = 0.60,
+) -> float:
+    """Return 0.60x throttle when SPY causal Parkinson vol ratio (pk_5d/pk_22d) > 1.30, else 1.0."""
+    if spy_pk_vol_ratio is None:
+        return 1.0
+    try:
+        val = float(spy_pk_vol_ratio)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(val) or val <= 0:
+        return 1.0
+    return float(cut_mult) if val > threshold else 1.0
+
+
 def evaluate_intraday_dd_governor(
     equity: float,
     sod_equity: float,
@@ -315,9 +332,11 @@ class RiskManager:
         confidence: float = 0.7,
         daily_atr_pct: float | None = None,
         dd_size_mult: float = 1.0,
+        parkinson_vol_pct: float | None = None,
+        vol_regime_mult: float = 1.0,
     ) -> int:
         """Position size for a short. Stop is ABOVE entry (stop_price > entry_price)."""
-        if dd_size_mult <= 0:
+        if dd_size_mult <= 0 or vol_regime_mult <= 0:
             return 0
         p = _get_profile(regime)
         short_mult = p.get("short_size_mult", 0.0)
@@ -333,8 +352,9 @@ class RiskManager:
         else:
             conf_mult = 0.6
 
-        vol_scale = compute_vol_scale(daily_atr_pct)
-        risk_pct = BASE_CONFIG["risk_per_trade_pct"] * short_mult * conf_mult * vol_scale * dd_size_mult
+        sizing_vol_pct = parkinson_vol_pct if (parkinson_vol_pct is not None and parkinson_vol_pct > 0) else daily_atr_pct
+        vol_scale = compute_vol_scale(sizing_vol_pct)
+        risk_pct = BASE_CONFIG["risk_per_trade_pct"] * short_mult * conf_mult * vol_scale * dd_size_mult * vol_regime_mult
         dollar_risk = portfolio_value * risk_pct
         stop_distance = abs(stop_price - entry_price) / entry_price
         if stop_distance < 0.005:
@@ -348,7 +368,7 @@ class RiskManager:
         shares = int(position_value / entry_price)
         logger.info(
             f"Short size: conv={confidence:.2f} short_mult={short_mult}x "
-            f"vol={vol_scale:.2f}x dd={dd_size_mult:.2f}x → ${position_value:,.0f} = {shares} shares @ ${entry_price:.2f} (stop=${stop_price:.2f})"
+            f"vol={vol_scale:.2f}x dd={dd_size_mult:.2f}x vreg={vol_regime_mult:.2f}x → ${position_value:,.0f} = {shares} shares @ ${entry_price:.2f} (stop=${stop_price:.2f})"
         )
         return max(1, shares)
 
@@ -363,6 +383,8 @@ class RiskManager:
         confidence: float = 0.7,
         daily_atr_pct: float | None = None,
         dd_size_mult: float = 1.0,
+        parkinson_vol_pct: float | None = None,
+        vol_regime_mult: float = 1.0,
     ) -> int:
         """Confidence-scaled position sizing.
         
@@ -373,7 +395,7 @@ class RiskManager:
           >= 0.60  →  0.6x  (low-moderate = reduced)
           <  0.60  →  0.3x  (low conviction = minimal skin)
         """
-        if dd_size_mult <= 0:
+        if dd_size_mult <= 0 or vol_regime_mult <= 0:
             return 0
         p = _get_profile(regime)
         if p["size_mult"] == 0.0 or entry_price <= 0 or stop_price <= 0:
@@ -393,9 +415,10 @@ class RiskManager:
         else:
             conf_mult = 0.3
 
-        # Phase1 rocket: 1% risk base, scaled by inverse Daily-ATR vol & DD governor
-        vol_scale = compute_vol_scale(daily_atr_pct)
-        risk_pct = BASE_CONFIG["risk_per_trade_pct"] * p["size_mult"] * conf_mult * vol_scale * dd_size_mult
+        # 1% risk base, scaled by inverse Parkinson/Daily-ATR vol, DD governor & SPY vol-expansion throttle
+        sizing_vol_pct = parkinson_vol_pct if (parkinson_vol_pct is not None and parkinson_vol_pct > 0) else daily_atr_pct
+        vol_scale = compute_vol_scale(sizing_vol_pct)
+        risk_pct = BASE_CONFIG["risk_per_trade_pct"] * p["size_mult"] * conf_mult * vol_scale * dd_size_mult * vol_regime_mult
         dollar_risk = portfolio_value * risk_pct
         stop_distance = abs(entry_price - stop_price) / entry_price
 
@@ -417,7 +440,7 @@ class RiskManager:
         shares = int(position_value / entry_price)
         logger.info(
             f"Size calc: conv={confidence:.2f} conf_mult={conf_mult}x regime_mult={p['size_mult']}x "
-            f"vol={vol_scale:.2f}x dd={dd_size_mult:.2f}x → ${position_value:,.0f} = {shares} shares @ ${entry_price:.2f}"
+            f"vol={vol_scale:.2f}x dd={dd_size_mult:.2f}x vreg={vol_regime_mult:.2f}x → ${position_value:,.0f} = {shares} shares @ ${entry_price:.2f}"
         )
         return max(1, shares)
 
